@@ -53,7 +53,7 @@ function renderStatus(data) {
     trackArtistEl.textContent = 'Start playback in TIDAL';
   } else {
     trackTitleEl.textContent = 'No active TIDAL tab';
-    trackArtistEl.textContent = 'Open listen.tidal.com to sync';
+    trackArtistEl.textContent = 'Open tidal.com in this browser to sync';
   }
 
   const label = count === 1 ? '1 playlist cached' : `${count} playlists cached`;
@@ -142,8 +142,10 @@ refreshBtn.addEventListener('click', async () => {
       await loadStatus();
       const count = response.playlistCount || 0;
       setStatusMessage(`Refreshed (${count} ${count === 1 ? 'playlist' : 'playlists'} cached).`, 'success');
+    } else if (response?.reason === 'tab-unresponsive') {
+      setStatusMessage('Found a TIDAL tab, but it did not respond. Reload the TIDAL tab once and try again.', 'error');
     } else if (response?.reason === 'no-tidal-tab') {
-      setStatusMessage('Open listen.tidal.com first to scan playlists.', 'error');
+      setStatusMessage('No TIDAL tab found in this browser. Open tidal.com (web player, not desktop app).', 'error');
     } else {
       setStatusMessage(response?.error || 'Could not refresh playlists.', 'error');
     }

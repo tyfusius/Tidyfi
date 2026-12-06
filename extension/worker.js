@@ -2,7 +2,8 @@
 'use strict';
 
 const BRIDGE_URL = 'http://127.0.0.1:41627/exchange';
-const PLAYER_URLS = ['https://listen.tidal.com/*'];
+const PLAYER_URLS = ['https://listen.tidal.com/*', 'https://tidal.com/*'];
+const CONTENT_SCRIPT_FILES = ['providers/tidal.js', 'player.js'];
 const ALARM_NAME = 'reconnect';
 const POLL_INTERVAL_MS = 900;
 const TAB_TIMEOUT_MS = 650;
@@ -101,23 +102,48 @@ function selectBestPlayer(players) {
     || null;
 }
 
-async function sendTabMessageWithTimeout(tabId, message, timeoutMs) {
+async function sendTabMessageRaw(tabId, message, timeoutMs) {
   let timerId = null;
   try {
     const timeoutPromise = new Promise((resolve) => {
-      timerId = setTimeout(() => resolve(null), timeoutMs);
+      timerId = setTimeout(() => resolve({ ok: false, timedOut: true }), timeoutMs);
     });
     const messagePromise = (async () => {
       try {
-        return await chrome.tabs.sendMessage(tabId, message);
-      } catch {
-        return null;
+        const value = await chrome.tabs.sendMessage(tabId, message);
+        return { ok: true, value };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
       }
     })();
     return await Promise.race([messagePromise, timeoutPromise]);
   } finally {
     if (timerId !== null) clearTimeout(timerId);
   }
+}
+
+async function sendTabMessageWithTimeout(tabId, message, timeoutMs) {
+  const first = await sendTabMessageRaw(tabId, message, timeoutMs);
+  if (first.ok) return first.value;
+
+  // If the TIDAL tab was already open before installing/reloading the extension,
+  // programmatically inject the content scripts and retry once automatically.
+  if (!first.timedOut && chrome.scripting?.executeScript) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: CONTENT_SCRIPT_FILES,
+      });
+      const retry = await sendTabMessageRaw(tabId, message, timeoutMs);
+      if (retry.ok) return retry.value;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 async function queryTidalPlayers() {
@@ -130,7 +156,7 @@ async function queryTidalPlayers() {
       return { tab: tab.id, state, audible: Boolean(tab.audible) };
     })
   );
-  return results.filter(Boolean);
+  return { tabsFound: tabs.length, players: results.filter(Boolean) };
 }
 
 async function updateBadge(connection) {
@@ -204,7 +230,7 @@ async function runExchangeOnce() {
     }
     paired = true;
 
-    const players = await queryTidalPlayers();
+    const { players } = await queryTidalPlayers();
     target = selectBestPlayer(players);
 
     let payload = { tab: null, state: null };
@@ -316,11 +342,16 @@ async function exchange(forceFresh = false) {
 async function refreshPlaylistsNow() {
   const stored = await chrome.storage.local.get(['cachedPlaylists']);
   let cachedPlaylists = Array.isArray(stored.cachedPlaylists) ? stored.cachedPlaylists : [];
-  const players = await queryTidalPlayers();
+  const { tabsFound, players } = await queryTidalPlayers();
   const target = selectBestPlayer(players);
 
   if (!target) {
-    return { ok: false, reason: 'no-tidal-tab', playlistCount: cachedPlaylists.length };
+    return {
+      ok: false,
+      reason: tabsFound > 0 ? 'tab-unresponsive' : 'no-tidal-tab',
+      tabsFound,
+      playlistCount: cachedPlaylists.length,
+    };
   }
 
   const reply = await sendTabMessageWithTimeout(

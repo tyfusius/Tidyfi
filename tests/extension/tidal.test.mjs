@@ -223,10 +223,11 @@ test('manifest.json is valid MV3 with real icons, scoped permissions, and valid 
   assert.equal(manifest.background?.service_worker, 'worker.js');
   assert.equal(manifest.action?.default_popup, 'pair.html');
 
-  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'tabs']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'tabs', 'scripting']);
   assert.deepEqual(manifest.host_permissions, [
     'http://127.0.0.1/*',
     'https://listen.tidal.com/*',
+    'https://tidal.com/*',
   ]);
 
   // Verify every declared icon exists on disk with exact PNG dimensions
@@ -245,7 +246,10 @@ test('manifest.json is valid MV3 with real icons, scoped permissions, and valid 
   // Verify content scripts and service worker files exist
   assert.ok(fs.existsSync(path.join(EXT_DIR, manifest.background.service_worker)));
   assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts.length === 1);
-  assert.deepEqual(manifest.content_scripts[0].matches, ['https://listen.tidal.com/*']);
+  assert.deepEqual(manifest.content_scripts[0].matches, [
+    'https://listen.tidal.com/*',
+    'https://tidal.com/*',
+  ]);
   for (const scriptRel of manifest.content_scripts[0].js) {
     assert.ok(fs.existsSync(path.join(EXT_DIR, scriptRel)), `missing content script: ${scriptRel}`);
   }

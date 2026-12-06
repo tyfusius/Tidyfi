@@ -174,8 +174,11 @@
     return null;
   }
 
-  function canonicalPlaylistUrl(id) {
-    return `${TIDAL_ORIGIN}/playlist/${id}`;
+  function canonicalPlaylistUrl(id, origin) {
+    const base = origin && /^https:\/\/(listen\.)?tidal\.com$/i.test(origin)
+      ? origin
+      : TIDAL_ORIGIN;
+    return `${base}/playlist/${id}`;
   }
 
   function cleanText(value) {

@@ -2,8 +2,10 @@
 (() => {
   'use strict';
 
+  if (globalThis.__TIDYFI_PLAYER_ATTACHED__) return;
   const provider = globalThis.TidyfiProvider;
   if (!provider) return;
+  globalThis.__TIDYFI_PLAYER_ATTACHED__ = true;
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.type !== 'string') return false;
