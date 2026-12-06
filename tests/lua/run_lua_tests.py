@@ -63,6 +63,7 @@ def verify_toc(meta: dict[str, str], files: list[pathlib.Path]) -> None:
     expected_order = [
         "Core.lua",
         "ZoneTracker.lua",
+        "ZoneBeacon.lua",
         "DockFrame.lua",
         "SettingsUI.lua",
         "SlashCommands.lua",

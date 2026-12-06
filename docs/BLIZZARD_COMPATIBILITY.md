@@ -45,10 +45,11 @@ This document strictly separates:
 
 ## 2. Source-Based Inferences
 
-1. **Live Zoning Trigger via `Logs/WoWCombatLog*.txt`:**
-   - Modern WoW clients emit `ZONE_CHANGE,<instanceID>,"<zoneName>",<difficultyID>` and `MAP_CHANGE,<uiMapID>,"<mapName>",...` entries into `Logs/WoWCombatLog*.txt` when `LoggingCombat(true)` is active.
-   - Tidyfi's Rust companion tails the newest `WoWCombatLog*.txt` in the configured WoW `Logs/` folder and matches parsed `instanceID`, `uiMapID`, or `zoneName` against configured zone-to-playlist rules.
-   - The addon never disables an already-active combat log (so raid logging is never interrupted).
+1. **Live Open-World & Subzone Detection via Zone Beacon (`addon/Tidyfi/ZoneBeacon.lua` + `desktop/src-tauri/src/zone_beacon.rs`):**
+   - `WoWCombatLog*.txt` only records `ZONE_CHANGE` on instance/loading-screen transitions (and buffers disk writes) — it does **not** record seamless open-world zone/subzone walks (e.g. `Westfall` -> `Duskwood` -> `The Hushed Bank`).
+   - To support instant open-world and subzone playlist switching without `/reload`, `ZoneBeacon.lua` renders a tiny non-interactive `112×4` px binary RGB strip (`TidyfiZoneBeaconFrame`, `TOPLEFT` of `UIParent`, `EnableMouse(false)`, `SetIgnoreParentScale(true)`) using standard `CreateTexture:SetColorTexture(0|1, 0|1, 0|1, 1)`.
+   - On Windows, `zone_beacon.rs` polls a `448×24` px strip from the top-left of the WoW client viewport (`GxWindowClass` via pure Win32 `user32`/`gdi32`, zero subprocesses, zero console flashes), self-calibrates cell width across DPI/UI scales using a 4-color preamble, validates a 6-bit checksum, and matches `instance` > `map` > `subzone` > `zone (subzone match)` > `zone`.
+   - `Logs/WoWCombatLog*.txt` tailing remains active as a complementary instance-transition watcher (and for non-Windows platforms).
 2. **SavedVariables (`TidyfiDB.lua`) Sync:**
    - WoW reads `WTF/Account/<Account>/SavedVariables/Tidyfi.lua` on login and `/reload`, and flushes it on `/reload` or logout.
    - The Rust desktop companion can read `TidyfiDB` (to import zone rules created via `/tidyfi bind`) and update the `syncedPlaylists` block in `Tidyfi.lua` cleanly when WoW is not writing (or before `/reload`) without clobbering user rules.

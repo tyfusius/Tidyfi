@@ -159,12 +159,16 @@ function ZoneTracker.MatchRule(zoneInfo, rules)
         end
     end
 
-    -- 3. subzone (matching subZone)
+    -- 3. subzone (matching explicit subzone rule, then Zone rule matching subZone)
     local subZone = ns.Trim(zoneInfo.subZone)
     if subZone ~= "" then
         local k, r = findEnabledRule(rules, "subzone", subZone)
         if k then
             return k, r
+        end
+        local zk, zr = findEnabledRule(rules, "zone", subZone)
+        if zk then
+            return zk, zr
         end
     end
 

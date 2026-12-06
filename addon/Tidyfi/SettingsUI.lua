@@ -172,6 +172,12 @@ local function applyDebug(value)
     ns.FireCallback("SETTINGS_CHANGED")
 end
 
+local function applyZoneBeacon(value)
+    local db = ns.EnsureDB()
+    db.zoneBeaconEnabled = value and true or false
+    ns.FireCallback("SETTINGS_CHANGED")
+end
+
 --------------------------------------------------------------------------------
 -- Blizzard AddOns Settings Canvas Panel
 --------------------------------------------------------------------------------
@@ -203,28 +209,29 @@ function SettingsUI:BuildBlizzardCanvas()
 
         local statusLabel = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
         if statusLabel and type(statusLabel.SetPoint) == "function" then
-            statusLabel:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -240)
+            statusLabel:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -264)
         end
         self.widgets.canvas.statusLabel = statusLabel
 
         local reloadTip = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
         if reloadTip and type(reloadTip.SetPoint) == "function" then
-            reloadTip:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -330)
+            reloadTip:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -354)
         end
-        setTextSafe(reloadTip, "Type /reload after adding in-game rules so the Tidyfi desktop overlay imports them immediately.")
+        setTextSafe(reloadTip, "Live Zone Beacon streams open-world zones and subzones directly to the Tidyfi Windows overlay without /reload.")
     end
 
     self.widgets.canvas.cbEnabled = createCheckbox(panel, "Enable Tidyfi", 16, -74, applyEnabled)
-    self.widgets.canvas.cbAutoLog = createCheckbox(panel, "Auto Combat Log for Live Zoning (never turns off existing raid logs)", 16, -104, applyAutoCombatLog)
-    self.widgets.canvas.cbShowDock = createCheckbox(panel, "Show HUD Dock Anchor", 16, -134, applyShowDock)
-    self.widgets.canvas.cbLockDock = createCheckbox(panel, "Lock HUD Dock Position", 16, -164, applyDockLocked)
-    self.widgets.canvas.cbDebug = createCheckbox(panel, "Debug Chat Messages", 16, -194, applyDebug)
+    self.widgets.canvas.cbBeacon = createCheckbox(panel, "Live Zone Beacon (instant open-world & subzone playlist switching)", 16, -104, applyZoneBeacon)
+    self.widgets.canvas.cbAutoLog = createCheckbox(panel, "Auto Combat Log for Instance Zoning (never turns off existing raid logs)", 16, -134, applyAutoCombatLog)
+    self.widgets.canvas.cbShowDock = createCheckbox(panel, "Show HUD Dock Anchor", 16, -164, applyShowDock)
+    self.widgets.canvas.cbLockDock = createCheckbox(panel, "Lock HUD Dock Position", 16, -194, applyDockLocked)
+    self.widgets.canvas.cbDebug = createCheckbox(panel, "Debug Chat Messages", 16, -224, applyDebug)
 
-    createButton(panel, "Open Zone Rule Manager (/tidyfi)", 230, 26, 16, -280, function()
+    createButton(panel, "Open Zone Rule Manager (/tidyfi)", 230, 26, 16, -304, function()
         self:ShowConfigWindow()
     end)
 
-    createButton(panel, "Reset Dock Position", 150, 26, 258, -280, function()
+    createButton(panel, "Reset Dock Position", 150, 26, 258, -304, function()
         if ns.DockFrame then
             ns.DockFrame:ResetPosition()
             ns.Print("HUD Dock position reset to default.")
@@ -612,6 +619,7 @@ function SettingsUI:Refresh()
     -- Sync Blizzard canvas checkboxes
     if self.widgets.canvas then
         syncCheck(self.widgets.canvas.cbEnabled, db.enabled)
+        syncCheck(self.widgets.canvas.cbBeacon, db.zoneBeaconEnabled ~= false)
         syncCheck(self.widgets.canvas.cbAutoLog, db.autoCombatLog)
         syncCheck(self.widgets.canvas.cbShowDock, db.showDock)
         syncCheck(self.widgets.canvas.cbLockDock, db.dockLocked)

@@ -853,6 +853,49 @@ function M.run_all(tocFiles)
         assert_true(sb.ns.SettingsUI.configFrame:IsShown())
     end)
 
+    -- 13. Live Zone Beacon cross-language Hash18 + 28-cell encoding + subzone-as-zone matching
+    addTest("zone_beacon_hash18_encoding_and_subzone_as_zone_match", function()
+        local sb = createWoWSandbox({
+            realZone = "Duskwood",
+            zoneText = "Duskwood",
+            subZone = "The Hushed Bank",
+            instanceName = "Eastern Kingdoms",
+            instanceID = 0,
+            uiMapID = 1431,
+        })
+        sb.loadAddon(tocFiles)
+        sb.fireEvent("ADDON_LOADED", "Tidyfi")
+
+        -- Exact cross-language hash18 vectors (must match Rust zone_beacon::hash18 bit-for-bit!)
+        assert_eq(sb.ns.ZoneBeacon.Hash18(""), 0)
+        assert_eq(sb.ns.ZoneBeacon.Hash18("   "), 0)
+        assert_eq(sb.ns.ZoneBeacon.Hash18("Duskwood"), 218468)
+        assert_eq(sb.ns.ZoneBeacon.Hash18("  duskwood  "), 218468)
+        assert_eq(sb.ns.ZoneBeacon.Hash18("The Hushed Bank"), 52604)
+        assert_eq(sb.ns.ZoneBeacon.Hash18("Westfall"), 100376)
+        assert_eq(sb.ns.ZoneBeacon.Hash18("Stormwind City"), 96721)
+        assert_eq(sb.ns.ZoneBeacon.Hash18("Molten Core"), 201302)
+
+        -- Subzone saved as Zone Name ("The Hushed Bank") must take priority over parent zone ("Duskwood")
+        sb.ns.SetZoneRule({ matchType = "zone", matchValue = "Duskwood", playlistId = "pl-1", playlistName = "Pillow Talk", enabled = true })
+        sb.ns.SetZoneRule({ matchType = "zone", matchValue = "The Hushed Bank", playlistId = "pl-2", playlistName = "Gago", enabled = true })
+        sb.fireEvent("PLAYER_ENTERING_WORLD", true, false)
+        assert_eq(sb.env.TidyfiDB.lastZone.matchedRuleKey, "zone:the hushed bank")
+
+        -- Verify 28-cell beacon encoding & checksum
+        local cells = sb.ns.ZoneBeacon.lastCells
+        assert_eq(#cells, 28)
+        assert_eq(cells[1], 5) -- Magenta
+        assert_eq(cells[2], 3) -- Cyan
+        assert_eq(cells[3], 6) -- Yellow
+        assert_eq(cells[4], 2) -- Green
+        local sum = 17
+        for i = 5, 26 do
+            sum = (sum + cells[i]) % 64
+        end
+        assert_eq(cells[27] * 8 + cells[28], sum)
+    end)
+
     local passed = 0
     local failures = {}
 

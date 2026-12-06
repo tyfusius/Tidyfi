@@ -2,6 +2,7 @@ pub mod bridge;
 pub mod config;
 pub mod protocol;
 pub mod saved_vars;
+pub mod zone_beacon;
 pub mod zone_watcher;
 
 use crate::bridge::{start_bridge_server, BridgeCore};
@@ -11,6 +12,7 @@ use crate::protocol::{
     PlaylistItem, ZoneMatchType, ZoneRule, BRIDGE_ADDR, MAX_ID_LEN, MAX_NAME_LEN,
 };
 use crate::saved_vars::{parse_tidyfi_saved_vars, sync_playlists_to_saved_vars};
+use crate::zone_beacon::{match_beacon_rule, poll_wow_beacon, BeaconPollResult, BeaconReading};
 use crate::zone_watcher::{match_zone_rule, LogFileTailer, TriggerDebouncer, ZoneContext};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -35,6 +37,7 @@ pub struct AppState {
     bridge_error: Mutex<Option<String>>,
     last_zone: Mutex<Option<LastZoneEvent>>,
     watcher_file: Mutex<Option<String>>,
+    beacon_active: AtomicBool,
     debouncer: Mutex<TriggerDebouncer>,
 }
 
@@ -50,6 +53,7 @@ impl AppState {
             bridge_error: Mutex::new(None),
             last_zone: Mutex::new(None),
             watcher_file: Mutex::new(None),
+            beacon_active: AtomicBool::new(false),
             debouncer: Mutex::new(TriggerDebouncer::default()),
         }
     }
@@ -84,11 +88,21 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            watcher_file: self
-                .watcher_file
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            watcher_file: {
+                let log_file = self
+                    .watcher_file
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if self.beacon_active.load(Ordering::Relaxed) {
+                    match log_file {
+                        Some(f) => Some(format!("WoW Live Beacon + {f}")),
+                        None => Some("WoW Live Beacon".to_string()),
+                    }
+                } else {
+                    log_file
+                }
+            },
             zone_rules: cfg.zone_rules,
         }
     }
@@ -158,6 +172,65 @@ impl AppState {
             instance_id: ctx.instance_id,
             map_id: ctx.map_id,
             subzone_name: ctx.subzone_name,
+            matched_rule_id: matched.as_ref().map(|r| r.id.clone()),
+            matched_playlist_name: matched.as_ref().map(|r| r.playlist_name.clone()),
+            triggered,
+            timestamp_ms: now_unix_ms(),
+        };
+
+        *self.last_zone.lock().unwrap_or_else(|e| e.into_inner()) = Some(event.clone());
+        event
+    }
+
+    fn evaluate_beacon_reading(&self, reading: BeaconReading) -> LastZoneEvent {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let matched = match_beacon_rule(&reading, &cfg.zone_rules).cloned();
+        let mut triggered = false;
+
+        if let Some(rule) = &matched {
+            let bridge_connected = self.bridge.snapshot().connected;
+            if cfg.zone_triggers_enabled && bridge_connected {
+                let active_pl = self.bridge.active_playlist_id();
+                let should_fire = self
+                    .debouncer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .should_trigger(&rule.playlist_id, active_pl.as_deref(), Instant::now());
+
+                if should_fire {
+                    let shuffle_opt = if rule.shuffle { Some(true) } else { None };
+                    if self
+                        .bridge
+                        .enqueue_command(
+                            BridgeAction::PlayPlaylist,
+                            shuffle_opt,
+                            Some(rule.playlist_id.clone()),
+                            Some(rule.playlist_url.clone()),
+                            Some(rule.playlist_name.clone()),
+                        )
+                        .is_ok()
+                    {
+                        triggered = true;
+                    }
+                }
+            }
+        }
+
+        let matched_label = matched.as_ref().map(|r| r.match_value.clone());
+        let event = LastZoneEvent {
+            kind: "ZONE_BEACON".to_string(),
+            zone_name: matched_label,
+            instance_id: if reading.instance_id > 0 {
+                Some(reading.instance_id.to_string())
+            } else {
+                None
+            },
+            map_id: if reading.ui_map_id > 0 {
+                Some(reading.ui_map_id.to_string())
+            } else {
+                None
+            },
+            subzone_name: None,
             matched_rule_id: matched.as_ref().map(|r| r.id.clone()),
             matched_playlist_name: matched.as_ref().map(|r| r.playlist_name.clone()),
             triggered,
@@ -597,8 +670,8 @@ fn spawn_background_services(app: AppHandle, state: Arc<AppState>) {
 
     // 3. WoW Combat Log live zone watcher (polls every 750ms)
     {
-        let app_for_watcher = app;
-        let state_for_watcher = state;
+        let app_for_watcher = app.clone();
+        let state_for_watcher = state.clone();
         tauri::async_runtime::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(750));
             let mut tailer = LogFileTailer::new();
@@ -652,6 +725,61 @@ fn spawn_background_services(app: AppHandle, state: Arc<AppState>) {
 
                 if should_emit {
                     state_for_watcher.emit_snapshot(&app_for_watcher);
+                }
+            }
+        });
+    }
+
+    // 4. Live WoW Zone Beacon watcher (Windows open-world & subzone real-time detection, 500ms)
+    {
+        let app_for_beacon = app;
+        let state_for_beacon = state;
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            let mut last_reading: Option<BeaconReading> = None;
+            let mut last_rules_fingerprint: Option<String> = None;
+
+            loop {
+                interval.tick().await;
+                let poll_res = tokio::task::spawn_blocking(poll_wow_beacon)
+                    .await
+                    .unwrap_or(BeaconPollResult::NoWowWindow);
+
+                match poll_res {
+                    BeaconPollResult::Reading(reading) => {
+                        let was_active = state_for_beacon
+                            .beacon_active
+                            .swap(true, Ordering::Relaxed);
+                        let rules_fp = {
+                            let cfg = state_for_beacon
+                                .config
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            serde_json::to_string(&cfg.zone_rules).ok()
+                        };
+                        let changed = last_reading != Some(reading)
+                            || last_rules_fingerprint != rules_fp;
+                        if changed {
+                            last_reading = Some(reading);
+                            last_rules_fingerprint = rules_fp;
+                            state_for_beacon.evaluate_beacon_reading(reading);
+                            state_for_beacon.emit_snapshot(&app_for_beacon);
+                        } else if !was_active {
+                            state_for_beacon.emit_snapshot(&app_for_beacon);
+                        }
+                    }
+                    BeaconPollResult::WindowFoundNoBeacon | BeaconPollResult::NoWowWindow => {
+                        if state_for_beacon
+                            .beacon_active
+                            .swap(false, Ordering::Relaxed)
+                        {
+                            state_for_beacon.emit_snapshot(&app_for_beacon);
+                        }
+                    }
+                    BeaconPollResult::Unsupported => {
+                        // Platform does not support native beacon polling; stop task cleanly.
+                        break;
+                    }
                 }
             }
         });

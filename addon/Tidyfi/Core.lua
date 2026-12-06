@@ -218,6 +218,9 @@ function ns.EnsureDB()
     if db.autoCombatLog == nil then
         db.autoCombatLog = true
     end
+    if db.zoneBeaconEnabled == nil then
+        db.zoneBeaconEnabled = true
+    end
     if db.showDock == nil then
         db.showDock = false
     end
@@ -508,6 +511,9 @@ function ns.Initialize()
     ns.RegisterWoWEvent("ZONE_CHANGED_INDOORS")
     ns.RegisterWoWEvent("PLAYER_REGEN_ENABLED")
 
+    if ns.ZoneBeacon and type(ns.ZoneBeacon.Init) == "function" then
+        ns.ZoneBeacon:Init()
+    end
     if ns.DockFrame and type(ns.DockFrame.Init) == "function" then
         ns.DockFrame:Init()
     end

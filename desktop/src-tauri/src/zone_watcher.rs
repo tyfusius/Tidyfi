@@ -160,12 +160,13 @@ pub fn parse_combat_log_line(line: &str) -> Option<ParsedLogEvent> {
 }
 
 /// Matches a zone context against saved rules with priority:
-/// `instance` > `map` > `subzone` > `zone`.
+/// `instance` > `map` > `subzone` > `zone (matching subzone)` > `zone`.
 pub fn match_zone_rule<'a>(ctx: &ZoneContext, rules: &'a [ZoneRule]) -> Option<&'a ZoneRule> {
-    let priority_checks: [(ZoneMatchType, Option<&str>); 4] = [
+    let priority_checks: [(ZoneMatchType, Option<&str>); 5] = [
         (ZoneMatchType::Instance, ctx.instance_id.as_deref()),
         (ZoneMatchType::Map, ctx.map_id.as_deref()),
         (ZoneMatchType::Subzone, ctx.subzone_name.as_deref()),
+        (ZoneMatchType::Zone, ctx.subzone_name.as_deref()),
         (ZoneMatchType::Zone, ctx.zone_name.as_deref()),
     ];
 
