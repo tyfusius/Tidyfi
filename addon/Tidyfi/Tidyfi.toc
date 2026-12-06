@@ -1,0 +1,12 @@
+## Interface: 16001
+## Title: Tidyfi
+## Notes: WoW Forever music companion addon with zone-to-playlist bindings and HUD dock anchor
+## Author: Tidyfi
+## Version: 0.1.0
+## SavedVariables: TidyfiDB
+
+Core.lua
+ZoneTracker.lua
+DockFrame.lua
+SettingsUI.lua
+SlashCommands.lua

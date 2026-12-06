@@ -1,0 +1,15 @@
+{
+  "name": "tidyfi-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tidyfi floating WoW Forever music companion overlay (Tauri v2 + Rust)",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "check": "cargo check --manifest-path src-tauri/Cargo.toml",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

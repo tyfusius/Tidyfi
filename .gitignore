@@ -1,0 +1,24 @@
+# Local-only secrets, config, and reference drafts
+private/
+
+# Local release archives (preserved locally, never committed)
+dist/
+
+# Node / frontend dependencies & builds
+node_modules/
+desktop/dist/
+desktop/node_modules/
+
+# Rust / Tauri build artifacts
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/
+
+# Python / uv caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# macOS / OS noise
+.DS_Store
+Thumbs.db

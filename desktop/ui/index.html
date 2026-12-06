@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tidyfi</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="overlay-shell">
+    <!-- Top Drag Bar & Quick Actions -->
+    <header class="topbar" data-tauri-drag-region>
+      <div class="brand-cluster" data-tauri-drag-region>
+        <span id="status-dot" class="status-dot disconnected" title="Disconnected"></span>
+        <span class="brand-name" data-tauri-drag-region>TIDYFI</span>
+        <span id="topbar-pill" class="topbar-pill" data-tauri-drag-region>Waiting for TIDAL</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-playlists" class="icon-btn" type="button" title="Playlists Drawer" aria-label="Toggle Playlists">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 6h12M4 11h12M4 16h8M17 14v6l4-3-4-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="playlist-count-badge" class="btn-badge hidden">0</span>
+        </button>
+
+        <button id="btn-zones" class="icon-btn" type="button" title="Zones &amp; Setup" aria-label="Toggle Zones and Setup">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="12" cy="10" r="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+          </svg>
+        </button>
+
+        <button id="btn-pin" class="icon-btn active" type="button" title="Always on Top" aria-label="Toggle Always on Top">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 4h6l-1 5 3 3v2H7v-2l3-3-1-5zM12 14v7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+
+        <button id="btn-copy-code" class="icon-btn" type="button" title="Copy Pairing Code" aria-label="Copy Pairing Code">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M15 7a4 4 0 1 1 0 8h-1m-5 2a4 4 0 1 1 0-8h1m-1 4h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+
+        <button id="btn-close" class="icon-btn danger" type="button" title="Close Overlay" aria-label="Close Overlay">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Compact Now Playing Bar -->
+    <main class="player-row">
+      <div class="artwork-wrap">
+        <img id="album-art" class="album-art hidden" alt="Album art" referrerpolicy="no-referrer" />
+        <div id="album-art-fallback" class="album-art-fallback" aria-hidden="true">
+          <svg viewBox="0 0 48 48">
+            <rect x="3" y="3" width="42" height="42" rx="10" fill="#181d25" stroke="#d4af5f" stroke-opacity="0.35" stroke-width="1.5"/>
+            <rect x="13" y="19" width="4" height="10" rx="2" fill="#d4af5f"/>
+            <rect x="20" y="13" width="4" height="22" rx="2" fill="#6ee7d8"/>
+            <rect x="27" y="10" width="4" height="28" rx="2" fill="#6ee7d8"/>
+            <rect x="34" y="17" width="4" height="14" rx="2" fill="#d4af5f"/>
+          </svg>
+        </div>
+      </div>
+
+      <div class="track-meta">
+        <div id="track-title" class="track-title">Open TIDAL Web</div>
+        <div id="track-artist" class="track-artist">Connect browser extension to start</div>
+        <div class="meta-pills">
+          <span id="provider-pill" class="meta-pill provider">TIDAL</span>
+          <span id="zone-pill" class="meta-pill zone hidden"></span>
+        </div>
+      </div>
+
+      <div class="transport">
+        <button id="btn-shuffle" class="ctrl-btn" type="button" title="Shuffle" aria-label="Toggle Shuffle">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M16 4h4v4M4 18l5-5m5-5l6-4M16 20h4v-4M4 6l16 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+
+        <button id="btn-prev" class="ctrl-btn" type="button" title="Previous Track" aria-label="Previous Track">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6 6v12M18 6l-9 6 9 6V6z" fill="currentColor"/>
+          </svg>
+        </button>
+
+        <button id="btn-toggle" class="ctrl-btn primary" type="button" title="Play / Pause" aria-label="Play or Pause">
+          <svg id="icon-play" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 5.5v13l11-6.5-11-6.5z" fill="currentColor"/>
+          </svg>
+          <svg id="icon-pause" class="hidden" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="6.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/>
+            <rect x="13.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/>
+          </svg>
+        </button>
+
+        <button id="btn-next" class="ctrl-btn" type="button" title="Next Track" aria-label="Next Track">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M18 6v12M6 6l9 6-9 6V6z" fill="currentColor"/>
+          </svg>
+        </button>
+      </div>
+    </main>
+
+    <!-- Subtle Inline Toast -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Playlists Drawer -->
+    <section id="drawer-playlists" class="drawer hidden" aria-label="TIDAL Playlists">
+      <div class="drawer-toolbar">
+        <input id="playlist-search" class="text-input" type="search" placeholder="Filter TIDAL playlists..." autocomplete="off" />
+        <button id="btn-refresh-playlists" class="action-btn secondary" type="button" title="Refresh playlists from TIDAL">Refresh</button>
+      </div>
+      <div id="playlist-list" class="scroll-list playlist-list"></div>
+    </section>
+
+    <!-- Zones & Setup Drawer -->
+    <section id="drawer-zones" class="drawer hidden" aria-label="Zones and Setup">
+      <div class="scroll-list zones-scroll">
+        <!-- Bridge & Pairing -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Browser Bridge</span>
+            <span id="bridge-status-text" class="card-sub">127.0.0.1:41627</span>
+          </div>
+          <div class="inline-row">
+            <code id="pairing-preview" class="code-chip">••••••••</code>
+            <button id="btn-copy-code-drawer" class="action-btn secondary" type="button">Copy Code</button>
+            <button id="btn-open-tidal" class="action-btn accent" type="button">Open TIDAL</button>
+          </div>
+        </div>
+
+        <!-- WoW Forever Paths -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">WoW Forever Sync</span>
+            <span id="watcher-file-badge" class="card-sub">No log attached</span>
+          </div>
+          <div class="field-stack">
+            <label class="field-label" for="input-logs-dir">Combat Logs Folder (<code>Logs/</code>)</label>
+            <input id="input-logs-dir" class="text-input" type="text" placeholder="C:\WoW Forever\Logs" autocomplete="off" />
+
+            <label class="field-label" for="input-sv-path">SavedVariables File (<code>Tidyfi.lua</code>, optional)</label>
+            <input id="input-sv-path" class="text-input" type="text" placeholder="C:\WoW Forever\WTF\Account\...\SavedVariables\Tidyfi.lua" autocomplete="off" />
+          </div>
+          <div class="inline-row wrap">
+            <button id="btn-save-paths" class="action-btn primary-gold" type="button">Save Paths</button>
+            <button id="btn-import-rules" class="action-btn secondary" type="button">Import In-Game Rules</button>
+            <button id="btn-sync-sv" class="action-btn secondary" type="button">Sync Playlists to WoW</button>
+          </div>
+        </div>
+
+        <!-- Auto-Switch & Simulate -->
+        <div class="card">
+          <div class="card-head">
+            <label class="toggle-label">
+              <input id="chk-zone-triggers" type="checkbox" checked />
+              <span>Auto-Switch on Zoning</span>
+            </label>
+            <span id="last-zone-summary" class="card-sub">No zone seen yet</span>
+          </div>
+
+          <form id="form-simulate" class="inline-row">
+            <select id="sim-match-type" class="select-input compact" aria-label="Simulate match type">
+              <option value="zone">Zone</option>
+              <option value="instance">Instance ID</option>
+              <option value="map">Map ID</option>
+              <option value="subzone">Subzone</option>
+            </select>
+            <input id="sim-value" class="text-input" type="text" placeholder="Simulate zone (e.g. Stormwind City or 409)" autocomplete="off" />
+            <button class="action-btn accent" type="submit">Test</button>
+          </form>
+        </div>
+
+        <!-- Add / Edit Zone Rule -->
+        <div class="card">
+          <div class="card-head">
+            <span id="rule-form-title" class="card-title">Bind Zone to Playlist</span>
+            <button id="btn-rule-reset" class="link-btn hidden" type="button">Cancel Edit</button>
+          </div>
+
+          <form id="form-zone-rule" class="rule-form">
+            <div class="inline-row">
+              <select id="rule-match-type" class="select-input compact" aria-label="Match type">
+                <option value="zone">Zone Name</option>
+                <option value="instance">Instance ID</option>
+                <option value="map">Map ID</option>
+                <option value="subzone">Subzone</option>
+              </select>
+              <input id="rule-match-value" class="text-input" type="text" placeholder="e.g. Molten Core or 409" required autocomplete="off" />
+            </div>
+
+            <div class="inline-row">
+              <select id="rule-playlist-select" class="select-input" aria-label="Playlist" required>
+                <option value="">Select a TIDAL playlist...</option>
+              </select>
+            </div>
+
+            <div class="inline-row space-between">
+              <label class="toggle-label small">
+                <input id="rule-shuffle" type="checkbox" checked />
+                <span>Force Shuffle</span>
+              </label>
+              <button class="action-btn primary-gold" type="submit">Save Rule</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Saved Zone Rules List -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Saved Zone Rules</span>
+            <span id="rules-count-text" class="card-sub">0 rules</span>
+          </div>
+          <div id="zone-rules-list" class="rules-list"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

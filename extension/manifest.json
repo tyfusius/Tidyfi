@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "Tidyfi Connector",
+  "description": "Connects TIDAL Web Player to the Tidyfi desktop overlay for World of Warcraft.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "storage",
+    "alarms",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://listen.tidal.com/*"
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "Tidyfi Connector",
+    "default_popup": "pair.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://listen.tidal.com/*"
+      ],
+      "js": [
+        "providers/tidal.js",
+        "player.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
