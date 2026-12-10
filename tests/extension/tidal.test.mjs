@@ -686,3 +686,178 @@ test('non-UUID TIDAL playlist slugs survive normalizePlaylistEntry and resolvePl
   assert.equal(state.playlists[0].id, slug);
   assert.equal(state.playlists[0].url, `https://listen.tidal.com/playlist/${slug}`);
 });
+
+// --- 7. Regression tests for live tidal.com playlist playback bugs ---
+
+test('play-playlist finds shuffle-all inside <main> even when top app bar has data-test="header" and skips CSS-hidden duplicates', () => {
+  const idGago = '44444444-4444-4444-4444-444444444444';
+  const hiddenShuffle = new FakeElement('button', { 'data-test': 'shuffle-all', class: 'sticky-hidden' }, [], { text: 'Shuffle' });
+  const visiblePlay = new FakeElement('button', { 'data-test': 'play-all' }, [], { text: 'Play' });
+  const visibleShuffle = new FakeElement('button', { 'data-test': 'shuffle-all' }, [], { text: 'Shuffle' });
+
+  // Mirrors live https://tidal.com/playlist/... DOM where top app bar uses data-test="header" before <main>
+  const doc = new FakeDocument([
+    new FakeElement('div', { 'data-test': 'header' }, [
+      new FakeElement('button', { 'aria-label': 'Back' }),
+    ]),
+    new FakeElement('main', {}, [
+      hiddenShuffle,
+      visiblePlay,
+      visibleShuffle,
+    ]),
+    new FakeElement('div', { id: 'footerPlayer' }, [
+      new FakeElement('button', { 'data-test': 'pause' }),
+      new FakeElement('button', { 'data-test': 'shuffle' }),
+    ]),
+  ]);
+
+  const provider = createTidalProvider({
+    document: doc,
+    location: { origin: 'https://tidal.com', pathname: `/playlist/${idGago}`, href: `https://tidal.com/playlist/${idGago}` },
+    navigator: {},
+    sessionStorage: new FakeStorage(),
+    getComputedStyle: (el) => ({
+      display: 'block',
+      visibility: el === hiddenShuffle ? 'hidden' : 'visible',
+      pointerEvents: 'auto',
+      opacity: '1',
+    }),
+  });
+
+  try {
+    const res = provider.run({
+      action: 'play-playlist',
+      playlistId: idGago,
+      playlistUrl: `https://listen.tidal.com/playlist/${idGago}`,
+      shuffle: true,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.immediate, true);
+    assert.equal(hiddenShuffle.clicks, 0, 'must skip CSS-hidden duplicate shuffle-all button');
+    assert.equal(visibleShuffle.clicks, 1, 'must click visible shuffle-all button inside <main>');
+    assert.equal(visiblePlay.clicks, 0);
+  } finally {
+    provider.cleanup();
+  }
+});
+
+test('play-playlist preserves https://tidal.com origin on fallback navigation even when rule URL is listen.tidal.com', () => {
+  const storage = new FakeStorage();
+  const idTarget = '55555555-5555-5555-5555-555555555555';
+  let assignedUrl = null;
+
+  const loc = {
+    origin: 'https://tidal.com',
+    pathname: '/home',
+    href: 'https://tidal.com/home',
+    assign(url) {
+      assignedUrl = url;
+    },
+  };
+  const doc = new FakeDocument([new FakeElement('main', {}, [])]);
+
+  const provider = createTidalProvider({
+    document: doc,
+    location: loc,
+    navigator: {},
+    sessionStorage: storage,
+  });
+
+  try {
+    const res = provider.run({
+      action: 'play-playlist',
+      playlistId: idTarget,
+      playlistUrl: `https://listen.tidal.com/playlist/${idTarget}`,
+      shuffle: true,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.navigating, true);
+    assert.equal(
+      assignedUrl,
+      `https://tidal.com/playlist/${idTarget}`,
+      'fallback navigation must stay on https://tidal.com so sessionStorage pending intent survives'
+    );
+  } finally {
+    provider.cleanup();
+  }
+});
+
+test('play-playlist SPA navigation between two playlists waits for new playlist DOM before clicking shuffle-all', () => {
+  const storage = new FakeStorage();
+  const idOld = '66666666-6666-6666-6666-666666666666';
+  const idNew = '77777777-7777-7777-7777-777777777777';
+  let currentNow = 3_000_000;
+  let observerCallback = null;
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      observerCallback = cb;
+    }
+    observe() {}
+    disconnect() {}
+  }
+
+  const oldShuffleBtn = new FakeElement('button', { 'data-test': 'shuffle-all' }, [], { text: 'Shuffle' });
+  const mainEl = new FakeElement('main', {}, [
+    new FakeElement('div', {}, [], { text: 'Pillow Talk' }),
+    oldShuffleBtn,
+  ]);
+  const loc = {
+    origin: 'https://tidal.com',
+    pathname: `/playlist/${idOld}`,
+    href: `https://tidal.com/playlist/${idOld}`,
+  };
+  const sidebarLink = new FakeElement('a', { href: `/playlist/${idNew}` }, [], {
+    text: 'Gago',
+    onClick() {
+      // React Router updates URL immediately BEFORE new playlist header finishes rendering.
+      loc.pathname = `/playlist/${idNew}`;
+      loc.href = `https://tidal.com/playlist/${idNew}`;
+    },
+  });
+  const doc = new FakeDocument([
+    new FakeElement('div', { 'data-test': 'header' }, []),
+    new FakeElement('nav', {}, [sidebarLink]),
+    mainEl,
+  ]);
+
+  const provider = createTidalProvider({
+    document: doc,
+    location: loc,
+    navigator: {},
+    sessionStorage: storage,
+    MutationObserver: FakeMutationObserver,
+    now: () => currentNow,
+  });
+
+  try {
+    const res = provider.run({ action: 'play-playlist', playlistId: idNew, shuffle: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.navigating, true);
+    assert.equal(sidebarLink.clicks, 1);
+
+    // Mutation fires 20ms later while old playlist header is STILL mounted -> must NOT click old button!
+    currentNow += 20;
+    assert.equal(typeof observerCallback, 'function');
+    observerCallback();
+    assert.equal(oldShuffleBtn.clicks, 0, 'must not click stale previous playlist button before new DOM renders');
+    assert.ok(storage.getItem(helpers.PENDING_PLAY_KEY), 'pending intent must stay armed while waiting');
+
+    // Now React renders the new playlist header with its own shuffle-all button
+    const newShuffleBtn = new FakeElement('button', { 'data-test': 'shuffle-all' }, [], { text: 'Shuffle' });
+    mainEl.children = [];
+    mainEl.appendChild(new FakeElement('div', {}, [], { text: 'Gago' }));
+    mainEl.appendChild(newShuffleBtn);
+    oldShuffleBtn.isConnected = false;
+
+    currentNow += 120;
+    observerCallback();
+    assert.equal(oldShuffleBtn.clicks, 0);
+    assert.equal(newShuffleBtn.clicks, 1, 'must click new playlist shuffle-all once new DOM mounts');
+    assert.equal(storage.getItem(helpers.PENDING_PLAY_KEY), null, 'pending intent cleared after click');
+  } finally {
+    provider.cleanup();
+  }
+});

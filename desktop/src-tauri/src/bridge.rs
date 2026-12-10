@@ -268,7 +268,7 @@ impl BridgeCore {
 
     pub fn active_playlist_id(&self) -> Option<String> {
         let snap = self.snapshot();
-        if snap.connected {
+        if snap.connected && snap.state.playing {
             snap.state.active_playlist_id
         } else {
             None
@@ -627,5 +627,41 @@ mod tests {
         );
         let (status, _) = oneshot_post(&router, Some(&format!("Bearer {token}")), oversized).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn active_playlist_id_requires_active_playback() {
+        let core = BridgeCore::new("b".repeat(48));
+        let t0 = Instant::now();
+
+        core.handle_exchange_at(
+            ExchangeRequest {
+                tab: Some(9),
+                state: Some(PlayerState {
+                    provider: "TIDAL".to_string(),
+                    playing: false,
+                    active_playlist_id: Some("pl-gago".to_string()),
+                    ..Default::default()
+                }),
+            },
+            t0,
+            1000,
+        );
+        assert_eq!(core.active_playlist_id(), None);
+
+        core.handle_exchange_at(
+            ExchangeRequest {
+                tab: Some(9),
+                state: Some(PlayerState {
+                    provider: "TIDAL".to_string(),
+                    playing: true,
+                    active_playlist_id: Some("pl-gago".to_string()),
+                    ..Default::default()
+                }),
+            },
+            t0 + Duration::from_millis(500),
+            1500,
+        );
+        assert_eq!(core.active_playlist_id().as_deref(), Some("pl-gago"));
     }
 }

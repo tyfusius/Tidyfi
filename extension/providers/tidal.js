@@ -7,6 +7,7 @@
   const PENDING_PLAY_KEY = 'tidyfi:pending-play:v1';
   const PENDING_PLAY_TTL_MS = 10_000;
   const PENDING_POLL_MS = 250;
+  const SPA_SETTLE_FALLBACK_MS = 750;
   const MAX_CACHED_PLAYLISTS = 200;
 
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -174,10 +175,21 @@
     return null;
   }
 
+  function extractTidalOrigin(value) {
+    if (typeof value !== 'string' || !value.trim()) return null;
+    try {
+      const parsed = new URL(value.trim());
+      if (parsed.protocol === 'https:' && /^(listen\.)?tidal\.com$/i.test(parsed.hostname)) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed URLs or origins.
+    }
+    return null;
+  }
+
   function canonicalPlaylistUrl(id, origin) {
-    const base = origin && /^https:\/\/(listen\.)?tidal\.com$/i.test(origin)
-      ? origin
-      : TIDAL_ORIGIN;
+    const base = extractTidalOrigin(origin) || TIDAL_ORIGIN;
     return `${base}/playlist/${id}`;
   }
 
@@ -196,17 +208,18 @@
     return false;
   }
 
-  function normalizePlaylistEntry(entry) {
+  function normalizePlaylistEntry(entry, preferredOrigin) {
     if (!entry || typeof entry !== 'object') return null;
     const id = extractPlaylistId(entry.id || '') || extractPlaylistId(entry.url || '');
     if (!id) return null;
     const name = cleanText(entry.name || '');
     if (isJunkPlaylistName(name)) return null;
     const artwork = isHttpsUrl(entry.artwork) ? entry.artwork.trim() : null;
+    const origin = extractTidalOrigin(preferredOrigin) || extractTidalOrigin(entry.url);
     return {
       id,
       name,
-      url: canonicalPlaylistUrl(id),
+      url: canonicalPlaylistUrl(id, origin),
       artwork,
     };
   }
@@ -252,7 +265,7 @@
     return order.slice(0, maxCount).map((key) => byId.get(key));
   }
 
-  function isButtonInteractive(button) {
+  function isButtonInteractive(button, getComputedStyleFn) {
     if (!button) return false;
     if (button.disabled) return false;
     if (typeof button.getAttribute === 'function' && button.getAttribute('aria-disabled') === 'true') {
@@ -261,9 +274,33 @@
     if (button.style && (button.style.display === 'none' || button.style.visibility === 'hidden')) {
       return false;
     }
+    if (typeof getComputedStyleFn === 'function') {
+      try {
+        const cs = getComputedStyleFn(button);
+        if (
+          cs &&
+          (cs.display === 'none' ||
+            cs.visibility === 'hidden' ||
+            cs.pointerEvents === 'none' ||
+            cs.opacity === '0')
+        ) {
+          return false;
+        }
+      } catch {
+        // Ignore computed style errors in non-DOM test harnesses.
+      }
+    }
     if (typeof button.getClientRects === 'function') {
       const rects = button.getClientRects();
       if (!rects || rects.length === 0) return false;
+      let hasArea = false;
+      for (const rect of rects) {
+        if (!rect || (typeof rect.width === 'number' && typeof rect.height === 'number' && rect.width > 0 && rect.height > 0)) {
+          hasArea = true;
+          break;
+        }
+      }
+      if (!hasArea) return false;
     }
     return true;
   }
@@ -306,17 +343,15 @@
     return false;
   }
 
-  function isInsideFooter(element) {
-    if (!element || typeof element.closest !== 'function') return false;
-    return Boolean(element.closest('#footerPlayer, [data-test="footer-player"]'));
-  }
-
   function createTidalProvider(env = {}) {
     const getDoc = () => env.document || rootScope.document;
     const getLoc = () => env.location || rootScope.location;
     const getNav = () => env.navigator || rootScope.navigator;
     const getStorage = () => (env.sessionStorage !== undefined ? env.sessionStorage : rootScope.sessionStorage);
     const getObserverCtor = () => (env.MutationObserver !== undefined ? env.MutationObserver : rootScope.MutationObserver);
+    const getComputedStyleFn = env.getComputedStyle !== undefined
+      ? env.getComputedStyle
+      : (typeof rootScope.getComputedStyle === 'function' ? rootScope.getComputedStyle.bind(rootScope) : null);
     const setTimer = env.setTimeout || rootScope.setTimeout.bind(rootScope);
     const clearTimer = env.clearTimeout || rootScope.clearTimeout.bind(rootScope);
     const setIntervalFn = env.setInterval || rootScope.setInterval.bind(rootScope);
@@ -326,6 +361,17 @@
     let activeObserver = null;
     let activePollId = null;
     let activeTimeoutId = null;
+    let pendingNavigation = null;
+
+    function isElementInteractive(button) {
+      return isButtonInteractive(button, getComputedStyleFn);
+    }
+
+    function getCurrentOrigin() {
+      const loc = getLoc();
+      if (!loc) return TIDAL_ORIGIN;
+      return extractTidalOrigin(loc.origin) || extractTidalOrigin(loc.href) || TIDAL_ORIGIN;
+    }
 
     function stopPendingWatchers() {
       if (activeObserver) {
@@ -392,7 +438,7 @@
           const button = typeof el.closest === 'function'
             ? (el.closest('button') || (el.tagName === 'BUTTON' ? el : null))
             : el;
-          if (isButtonInteractive(button)) return button;
+          if (isElementInteractive(button)) return button;
         }
       }
       return null;
@@ -538,7 +584,7 @@
           byId.set(key, {
             id,
             name: cleanedName,
-            url: canonicalPlaylistUrl(id),
+            url: canonicalPlaylistUrl(id, getCurrentOrigin()),
             artwork: validArt,
           });
           order.push(key);
@@ -625,29 +671,64 @@
       };
     }
 
+    function isInsideNonMainChrome(element) {
+      if (!element || typeof element.closest !== 'function') return false;
+      return Boolean(element.closest('#footerPlayer, [data-test="footer-player"], nav, aside'));
+    }
+
+    function getPlaylistActionScopes(doc) {
+      const scopes = [];
+      const seen = new Set();
+      const add = (el) => {
+        if (el && !seen.has(el) && typeof el.querySelectorAll === 'function') {
+          seen.add(el);
+          scopes.push(el);
+        }
+      };
+
+      // Priority order: dedicated playlist header, then main content region, then document fallback.
+      // Never lock solely to [data-test="header"], which on tidal.com is the top app bar outside <main>.
+      add(doc.querySelector?.('[data-test="playlist-header"]'));
+      add(doc.querySelector?.('main'));
+      add(doc.querySelector?.('[role="main"]'));
+      add(doc);
+      return scopes;
+    }
+
+    function readMainContentSignature() {
+      const doc = getDoc();
+      if (!doc || typeof doc.querySelector !== 'function') return '';
+      const mainEl = doc.querySelector('[data-test="playlist-header"], main, [role="main"]');
+      if (!mainEl) return '';
+      const textPart = cleanText(mainEl.textContent || '').slice(0, 256);
+      const img = typeof mainEl.querySelector === 'function' ? mainEl.querySelector('img') : null;
+      const imgUrl = getImageUrl(img) || '';
+      return `${textPart}|${imgUrl}`;
+    }
+
     function findPlaylistActionButton(wantShuffle) {
       const doc = getDoc();
       if (!doc || typeof doc.querySelectorAll !== 'function') return null;
 
-      const scope = doc.querySelector?.('[data-test="playlist-header"], [data-test="header"], main, [role="main"]') || doc;
-      const pickFirst = (selectors) => {
+      const scopes = getPlaylistActionScopes(doc);
+      const pickFirstIn = (scope, selectors) => {
         for (const selector of selectors) {
           const elements = [...scope.querySelectorAll(selector)];
           for (const el of elements) {
             const btn = typeof el.closest === 'function'
               ? (el.closest('button') || (el.tagName === 'BUTTON' ? el : null))
               : el;
-            if (!btn || isInsideFooter(btn)) continue;
-            if (isButtonInteractive(btn)) return btn;
+            if (!btn || isInsideNonMainChrome(btn)) continue;
+            if (isElementInteractive(btn)) return btn;
           }
         }
         return null;
       };
 
-      const pickByLabel = (pattern) => {
+      const pickByLabelIn = (scope, pattern) => {
         const buttons = [...scope.querySelectorAll('button')];
         for (const btn of buttons) {
-          if (isInsideFooter(btn) || !isButtonInteractive(btn)) continue;
+          if (isInsideNonMainChrome(btn) || !isElementInteractive(btn)) continue;
           const aria = typeof btn.getAttribute === 'function' ? cleanText(btn.getAttribute('aria-label') || '') : '';
           const text = cleanText(btn.textContent || '');
           if (pattern.test(aria) || pattern.test(text)) {
@@ -657,26 +738,33 @@
         return null;
       };
 
-      if (wantShuffle) {
-        const shuffleBtn = pickFirst([
-          '[data-test="shuffle-all"]',
-          '[data-test="playlist-shuffle"]',
-          '[data-test="shuffle-play"]',
-          'button[aria-label*="Shuffle" i]',
-        ]) || pickByLabel(/^shuffle(?:\s+(?:play|all))?$/i);
-        if (shuffleBtn) return { button: shuffleBtn, kind: 'shuffle' };
-      }
-
-      const playBtn = pickFirst([
+      const shuffleSelectors = [
+        '[data-test="shuffle-all"]',
+        '[data-test="playlist-shuffle"]',
+        '[data-test="shuffle-play"]',
+        '[data-test="shuffle-button"]',
+        '[data-test="shuffle"]',
+        'button[aria-label*="Shuffle" i]',
+      ];
+      const playSelectors = [
         '[data-test="play-all"]',
         '[data-test="playlist-play"]',
         '[data-test="play-button"]',
-        '[data-test="playlist-header"] [data-test="play"]',
-        'main [data-test="play"]',
         '[data-test="play"]',
-      ]) || pickByLabel(/^play(?:\s+(?:all|playlist))?$/i);
+      ];
 
-      if (playBtn) return { button: playBtn, kind: 'play' };
+      for (const scope of scopes) {
+        if (wantShuffle) {
+          const shuffleBtn = pickFirstIn(scope, shuffleSelectors)
+            || pickByLabelIn(scope, /^shuffle(?:\s+(?:play|all|playlist))?$/i);
+          if (shuffleBtn) return { button: shuffleBtn, kind: 'shuffle' };
+        }
+
+        const playBtn = pickFirstIn(scope, playSelectors)
+          || pickByLabelIn(scope, /^play(?:\s+(?:all|playlist))?$/i);
+        if (playBtn) return { button: playBtn, kind: 'play' };
+      }
+
       return null;
     }
 
@@ -695,10 +783,12 @@
     function tryFulfillPendingIntent() {
       const intent = readSessionJson(PENDING_PLAY_KEY);
       if (!intent || !intent.playlistId) {
+        pendingNavigation = null;
         stopPendingWatchers();
         return false;
       }
       if (typeof intent.expiresAt === 'number' && now() > intent.expiresAt) {
+        pendingNavigation = null;
         removeSessionKey(PENDING_PLAY_KEY);
         stopPendingWatchers();
         return false;
@@ -710,6 +800,20 @@
       const found = findPlaylistActionButton(Boolean(intent.shuffle));
       if (!found) return false;
 
+      const targetLower = String(intent.playlistId).toLowerCase();
+      if (pendingNavigation && pendingNavigation.targetId === targetLower) {
+        const prevBtn = pendingNavigation.previousButton;
+        const btnChanged = !prevBtn || found.button !== prevBtn || prevBtn.isConnected === false;
+        const currentSig = readMainContentSignature();
+        const sigChanged = Boolean(pendingNavigation.previousSignature)
+          && currentSig !== pendingNavigation.previousSignature;
+        const settledByTime = (now() - pendingNavigation.startedAt) >= SPA_SETTLE_FALLBACK_MS;
+        if (!btnChanged && !sigChanged && !settledByTime) {
+          return false;
+        }
+      }
+
+      pendingNavigation = null;
       removeSessionKey(PENDING_PLAY_KEY);
       stopPendingWatchers();
       return triggerPlaylistButton(found, Boolean(intent.shuffle));
@@ -718,10 +822,12 @@
     function checkPendingPlayIntent() {
       const intent = readSessionJson(PENDING_PLAY_KEY);
       if (!intent || !intent.playlistId) {
+        pendingNavigation = null;
         stopPendingWatchers();
         return false;
       }
       if (typeof intent.expiresAt === 'number' && now() > intent.expiresAt) {
+        pendingNavigation = null;
         removeSessionKey(PENDING_PLAY_KEY);
         stopPendingWatchers();
         return false;
@@ -752,6 +858,7 @@
       }, PENDING_POLL_MS);
 
       activeTimeoutId = setTimer(() => {
+        pendingNavigation = null;
         removeSessionKey(PENDING_PLAY_KEY);
         stopPendingWatchers();
       }, remaining);
@@ -780,7 +887,9 @@
       }
 
       const id = matched?.id || requestedId || extractPlaylistId(requestedUrl);
-      const url = matched?.url || (id ? canonicalPlaylistUrl(id) : (isHttpsUrl(requestedUrl) ? requestedUrl : null));
+      const url = id
+        ? canonicalPlaylistUrl(id, getCurrentOrigin())
+        : (isHttpsUrl(requestedUrl) ? requestedUrl : null);
       if (!id || !url) return null;
       return { id, url, matched };
     }
@@ -810,11 +919,25 @@
       if (activeId && activeId.toLowerCase() === target.id.toLowerCase()) {
         const found = findPlaylistActionButton(wantShuffle);
         if (found) {
+          pendingNavigation = null;
           removeSessionKey(PENDING_PLAY_KEY);
           stopPendingWatchers();
           triggerPlaylistButton(found, wantShuffle);
           return { ok: true, immediate: true, playlistId: target.id };
         }
+      }
+
+      if (activeId && activeId.toLowerCase() !== target.id.toLowerCase()) {
+        const previousFound = findPlaylistActionButton(wantShuffle);
+        pendingNavigation = {
+          targetId: target.id.toLowerCase(),
+          fromPlaylistId: activeId.toLowerCase(),
+          previousButton: previousFound ? previousFound.button : null,
+          previousSignature: readMainContentSignature(),
+          startedAt: now(),
+        };
+      } else {
+        pendingNavigation = null;
       }
 
       writeSessionJson(PENDING_PLAY_KEY, {
@@ -848,7 +971,7 @@
       if (playlists.length === 0 && doc && typeof doc.querySelectorAll === 'function') {
         const navButtons = [...doc.querySelectorAll('nav button[aria-expanded="false"], aside button[aria-expanded="false"]')];
         const toggleBtn = navButtons.find((btn) => {
-          if (!isButtonInteractive(btn)) return false;
+          if (!isElementInteractive(btn)) return false;
           const label = `${btn.getAttribute?.('aria-label') || ''} ${btn.textContent || ''}`;
           return /\bplaylists?\b/i.test(label);
         });
@@ -908,7 +1031,10 @@
       read,
       run,
       checkPendingPlayIntent,
-      cleanup: stopPendingWatchers,
+      cleanup() {
+        pendingNavigation = null;
+        stopPendingWatchers();
+      },
     };
   }
 
