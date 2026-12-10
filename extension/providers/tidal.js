@@ -7,7 +7,6 @@
   const PENDING_PLAY_KEY = 'tidyfi:pending-play:v1';
   const PENDING_PLAY_TTL_MS = 10_000;
   const PENDING_POLL_MS = 250;
-  const SPA_SETTLE_FALLBACK_MS = 750;
   const MAX_CACHED_PLAYLISTS = 200;
 
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -676,6 +675,11 @@
       return Boolean(element.closest('#footerPlayer, [data-test="footer-player"], nav, aside'));
     }
 
+    function isToggleButton(button) {
+      if (!button || typeof button.getAttribute !== 'function') return false;
+      return button.getAttribute('aria-pressed') !== null || button.getAttribute('aria-checked') !== null;
+    }
+
     function getPlaylistActionScopes(doc) {
       const scopes = [];
       const seen = new Set();
@@ -686,12 +690,15 @@
         }
       };
 
-      // Priority order: dedicated playlist header, then main content region, then document fallback.
-      // Never lock solely to [data-test="header"], which on tidal.com is the top app bar outside <main>.
+      // Priority order: dedicated playlist header, then main content region.
+      // Never lock solely to [data-test="header"] (top app bar on tidal.com), and
+      // only fall back to the full document when no content region exists at all.
       add(doc.querySelector?.('[data-test="playlist-header"]'));
       add(doc.querySelector?.('main'));
       add(doc.querySelector?.('[role="main"]'));
-      add(doc);
+      if (scopes.length === 0) {
+        add(doc);
+      }
       return scopes;
     }
 
@@ -711,7 +718,7 @@
       if (!doc || typeof doc.querySelectorAll !== 'function') return null;
 
       const scopes = getPlaylistActionScopes(doc);
-      const pickFirstIn = (scope, selectors) => {
+      const pickFirstIn = (scope, selectors, rejectToggle = false) => {
         for (const selector of selectors) {
           const elements = [...scope.querySelectorAll(selector)];
           for (const el of elements) {
@@ -719,16 +726,18 @@
               ? (el.closest('button') || (el.tagName === 'BUTTON' ? el : null))
               : el;
             if (!btn || isInsideNonMainChrome(btn)) continue;
+            if (rejectToggle && isToggleButton(btn)) continue;
             if (isElementInteractive(btn)) return btn;
           }
         }
         return null;
       };
 
-      const pickByLabelIn = (scope, pattern) => {
+      const pickByLabelIn = (scope, pattern, rejectToggle = false) => {
         const buttons = [...scope.querySelectorAll('button')];
         for (const btn of buttons) {
           if (isInsideNonMainChrome(btn) || !isElementInteractive(btn)) continue;
+          if (rejectToggle && isToggleButton(btn)) continue;
           const aria = typeof btn.getAttribute === 'function' ? cleanText(btn.getAttribute('aria-label') || '') : '';
           const text = cleanText(btn.textContent || '');
           if (pattern.test(aria) || pattern.test(text)) {
@@ -743,8 +752,6 @@
         '[data-test="playlist-shuffle"]',
         '[data-test="shuffle-play"]',
         '[data-test="shuffle-button"]',
-        '[data-test="shuffle"]',
-        'button[aria-label*="Shuffle" i]',
       ];
       const playSelectors = [
         '[data-test="play-all"]',
@@ -755,13 +762,13 @@
 
       for (const scope of scopes) {
         if (wantShuffle) {
-          const shuffleBtn = pickFirstIn(scope, shuffleSelectors)
-            || pickByLabelIn(scope, /^shuffle(?:\s+(?:play|all|playlist))?$/i);
+          const shuffleBtn = pickFirstIn(scope, shuffleSelectors, true)
+            || pickByLabelIn(scope, /^shuffle(?:\s+(?:play|all|playlist|tracks|all\s+tracks))?$/i, true);
           if (shuffleBtn) return { button: shuffleBtn, kind: 'shuffle' };
         }
 
-        const playBtn = pickFirstIn(scope, playSelectors)
-          || pickByLabelIn(scope, /^play(?:\s+(?:all|playlist))?$/i);
+        const playBtn = pickFirstIn(scope, playSelectors, false)
+          || pickByLabelIn(scope, /^play(?:\s+(?:all|playlist))?$/i, false);
         if (playBtn) return { button: playBtn, kind: 'play' };
       }
 
@@ -803,13 +810,14 @@
       const targetLower = String(intent.playlistId).toLowerCase();
       if (pendingNavigation && pendingNavigation.targetId === targetLower) {
         const prevBtn = pendingNavigation.previousButton;
-        const btnChanged = !prevBtn || found.button !== prevBtn || prevBtn.isConnected === false;
-        const currentSig = readMainContentSignature();
-        const sigChanged = Boolean(pendingNavigation.previousSignature)
-          && currentSig !== pendingNavigation.previousSignature;
-        const settledByTime = (now() - pendingNavigation.startedAt) >= SPA_SETTLE_FALLBACK_MS;
-        if (!btnChanged && !sigChanged && !settledByTime) {
-          return false;
+        const btnReplaced = !prevBtn || found.button !== prevBtn || prevBtn.isConnected === false;
+        if (!btnReplaced) {
+          const currentSig = readMainContentSignature();
+          const sigChanged = Boolean(pendingNavigation.previousSignature)
+            && currentSig !== pendingNavigation.previousSignature;
+          if (!sigChanged) {
+            return false;
+          }
         }
       }
 
@@ -927,14 +935,14 @@
         }
       }
 
-      if (activeId && activeId.toLowerCase() !== target.id.toLowerCase()) {
-        const previousFound = findPlaylistActionButton(wantShuffle);
+      const targetName = cleanText(target.matched?.name || command.playlistName || '');
+      if (!activeId || activeId.toLowerCase() !== target.id.toLowerCase()) {
+        const previousFound = findPlaylistActionButton(wantShuffle) || findPlaylistActionButton(false);
         pendingNavigation = {
           targetId: target.id.toLowerCase(),
-          fromPlaylistId: activeId.toLowerCase(),
+          targetName: targetName.toLowerCase(),
           previousButton: previousFound ? previousFound.button : null,
           previousSignature: readMainContentSignature(),
-          startedAt: now(),
         };
       } else {
         pendingNavigation = null;
@@ -942,6 +950,7 @@
 
       writeSessionJson(PENDING_PLAY_KEY, {
         playlistId: target.id,
+        playlistName: targetName,
         playlistUrl: target.url,
         shuffle: wantShuffle,
         expiresAt: now() + PENDING_PLAY_TTL_MS,

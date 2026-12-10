@@ -75,7 +75,7 @@ Do not hunt across the computer for Python environments.
 - **Roles (responsibilities, not permanent agents):**
   - **Orchestrator:** Main contact; agrees one observable outcome, acceptance criteria, and focused scope; coordinates implementation and delivery evidence; delegates system-developer implementation tasks to subagents running on Gemini 4 Neon (High) when warranted.
   - **System Developer / Engineer:** Owns implementation, meaningful tests, edit/test/fix passes, and affected docs.
-  - **Code Reviewer:** Reviews completed meaningful chunks in a separate context against acceptance criteria and actual validation output.
+  - **Code Reviewer (mandatory after every pass):** After every completed implementation pass or version, run an independent code review via **Codex with GPT Astra 6.2 on Ultra** (`codex review --uncommitted -c 'sandbox_mode="read-only"' -c 'model="gpt-6.2-astra"' -c 'model_reasoning_effort="ultra"'` for working-tree passes including untracked files, or `--base <base>` for committed branch diffs) against acceptance criteria and validation output before shipping/closing the pass.
 - **Design & Graphical Assets:** Use **Codex with GPT Sol 6.2** to generate graphical elements and images whenever needed for design going forward.
 - Activate only the roles needed; do not spawn workers or worktrees just for setup. Keep automated worker output out of the human-facing terminal (use handoff files if workers are used).
 - **Daily loop:** Agree outcome & scope -> inspect/research Forever APIs -> implement & validate (`tools/validate.py`) -> review when warranted -> report concise evidence and remaining live-client limits.

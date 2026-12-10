@@ -266,6 +266,14 @@ impl BridgeCore {
         self.snapshot_at(Instant::now())
     }
 
+    pub fn is_connected(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .last_seen
+            .map(|seen| Instant::now().saturating_duration_since(seen) <= Duration::from_millis(STALE_AFTER_MS))
+            .unwrap_or(false)
+    }
+
     pub fn active_playlist_id(&self) -> Option<String> {
         let snap = self.snapshot();
         if snap.connected && snap.state.playing {

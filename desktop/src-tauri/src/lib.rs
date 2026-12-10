@@ -612,6 +612,35 @@ fn close_overlay(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct BeaconReconnectTracker {
+    last_connected: bool,
+    pending_reconnect: bool,
+}
+
+impl BeaconReconnectTracker {
+    /// Tracks bridge connect/disconnect edges on every poll tick, even while WoW is
+    /// minimized or the beacon strip is temporarily unavailable.
+    fn observe(&mut self, connected: bool) {
+        if connected && !self.last_connected {
+            self.pending_reconnect = true;
+        } else if !connected {
+            self.pending_reconnect = false;
+        }
+        self.last_connected = connected;
+    }
+
+    /// Consumes a pending reconnect trigger once a valid beacon reading is captured.
+    fn take_pending(&mut self) -> bool {
+        if self.pending_reconnect {
+            self.pending_reconnect = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn spawn_background_services(app: AppHandle, state: Arc<AppState>) {
     // 1. Loopback HTTP bridge server on 127.0.0.1:41627
     {
@@ -738,10 +767,12 @@ fn spawn_background_services(app: AppHandle, state: Arc<AppState>) {
             let mut interval = tokio::time::interval(Duration::from_millis(500));
             let mut last_reading: Option<BeaconReading> = None;
             let mut last_rules_fingerprint: Option<String> = None;
-            let mut last_bridge_connected = false;
+            let mut reconnect_tracker = BeaconReconnectTracker::default();
 
             loop {
                 interval.tick().await;
+                reconnect_tracker.observe(state_for_beacon.bridge.is_connected());
+
                 let poll_res = tokio::task::spawn_blocking(poll_wow_beacon)
                     .await
                     .unwrap_or(BeaconPollResult::NoWowWindow);
@@ -758,13 +789,11 @@ fn spawn_background_services(app: AppHandle, state: Arc<AppState>) {
                                 .unwrap_or_else(|e| e.into_inner());
                             serde_json::to_string(&cfg.zone_rules).ok()
                         };
-                        let bridge_connected = state_for_beacon.bridge.snapshot().connected;
-                        let bridge_just_connected = bridge_connected && !last_bridge_connected;
-                        last_bridge_connected = bridge_connected;
+                        let bridge_reconnected = reconnect_tracker.take_pending();
 
                         let changed = last_reading != Some(reading)
                             || last_rules_fingerprint != rules_fp
-                            || bridge_just_connected;
+                            || bridge_reconnected;
                         if changed {
                             last_reading = Some(reading);
                             last_rules_fingerprint = rules_fp;
@@ -926,5 +955,24 @@ mod tests {
         assert_eq!(cmd.playlist_id.as_deref(), Some("pl-mc"));
         assert_eq!(cmd.shuffle, Some(true));
         assert_eq!(cmd.tab, Some(99));
+    }
+
+    #[test]
+    fn beacon_reconnect_tracker_captures_disconnect_while_wow_minimized() {
+        let mut tracker = BeaconReconnectTracker::default();
+
+        // Initial connect observed and consumed on first valid reading.
+        tracker.observe(true);
+        assert!(tracker.take_pending());
+        assert!(!tracker.take_pending());
+
+        // WoW minimized while TIDAL disconnects and later reconnects (no Reading arm runs).
+        tracker.observe(false);
+        tracker.observe(true);
+        tracker.observe(true);
+
+        // Restoring WoW in the same zone must still consume the pending reconnect trigger once.
+        assert!(tracker.take_pending());
+        assert!(!tracker.take_pending());
     }
 }

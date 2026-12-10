@@ -68,6 +68,204 @@ fn read_bits3(cells: &[u8], start: usize, count: usize) -> u32 {
     value
 }
 
+fn clean_seam_runs(runs: &[(u8, usize, usize)]) -> Vec<(u8, usize, usize)> {
+    // First bridge isolated 1px glitches sandwiched between identical symbols so real
+    // 1px cell fragments on either side are preserved instead of discarded.
+    let mut bridged: Vec<(u8, usize, usize)> = Vec::with_capacity(runs.len());
+    let mut i = 0;
+    while i < runs.len() {
+        let cur = runs[i];
+        if cur.2 == 1 && !bridged.is_empty() && i + 1 < runs.len() {
+            let prev = bridged.last_mut().unwrap();
+            let next = runs[i + 1];
+            if prev.0 == next.0 {
+                prev.2 = (next.1 + next.2).saturating_sub(prev.1);
+                i += 2;
+                continue;
+            }
+        }
+        if let Some(prev) = bridged.last_mut() {
+            if prev.0 == cur.0 && cur.1 == prev.1 + prev.2 {
+                prev.2 += cur.2;
+                i += 1;
+                continue;
+            }
+        }
+        bridged.push(cur);
+        i += 1;
+    }
+
+    // Then drop remaining isolated 1px transition pixels between two different symbols.
+    bridged.into_iter().filter(|r| r.2 >= 2).collect()
+}
+
+fn ols_fit_grid(pts: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let n = pts.len() as f64;
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    for &(px, py) in pts {
+        sx += px;
+        sy += py;
+        sxx += px * px;
+        sxy += px * py;
+    }
+    let denom = n * sxx - sx * sx;
+    if denom <= 1e-6 {
+        return None;
+    }
+    let fit_cw = (n * sxy - sx * sy) / denom;
+    let fit_x0 = (sy - fit_cw * sx) / n;
+    if (1.8..=17.0).contains(&fit_cw) {
+        Some((fit_x0, fit_cw))
+    } else {
+        None
+    }
+}
+
+fn fit_grid_from_runs(
+    runs: &[(u8, usize, usize)],
+    preamble_idx: usize,
+    init_pts: &[(f64, f64)],
+    init_x0: f64,
+    init_cw: f64,
+    alt_step: Option<(usize, usize)>,
+) -> (f64, f64, Option<(usize, usize)>) {
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(CELL_COUNT);
+    pts.extend_from_slice(init_pts);
+
+    let mut x0 = init_x0;
+    let mut cell_w = init_cw;
+    let mut cur_cell: usize = 3;
+    let mut alt_branch: Option<(usize, usize)> = None;
+
+    for (offset, &(_, run_start, run_w)) in runs[preamble_idx + 3..].iter().enumerate() {
+        let j = preamble_idx + 3 + offset;
+        // Never treat sub-cell transitions (e.g. 1px anti-aliasing glitches) as whole cells.
+        if (run_w as f64) < (cell_w * 0.5).max(1.5) {
+            continue;
+        }
+        let ratio = (run_w as f64) / cell_w;
+        let mut n_cells = ratio.round().max(1.0) as usize;
+        if let Some((alt_j, alt_count)) = alt_step {
+            if j == alt_j {
+                n_cells = alt_count;
+            }
+        } else if alt_branch.is_none()
+            && ratio >= 2.5
+            && (ratio - (n_cells as f64)).abs() >= 0.18
+        {
+            let other = if (n_cells as f64) > ratio {
+                ratio.floor() as usize
+            } else {
+                ratio.ceil() as usize
+            };
+            if other >= 1 && other != n_cells {
+                alt_branch = Some((j, other));
+            }
+        }
+
+        let next_cell = cur_cell + n_cells;
+        if next_cell >= CELL_COUNT {
+            break;
+        }
+        pts.push((next_cell as f64, (run_start + run_w) as f64));
+        cur_cell = next_cell;
+
+        if let Some((fit_x0, fit_cw)) = ols_fit_grid(&pts) {
+            x0 = fit_x0;
+            cell_w = fit_cw;
+        }
+    }
+
+    (x0, cell_w, alt_branch)
+}
+
+fn sample_and_verify_grid<F>(x0: f64, cell_w: f64, width: usize, sym_at: &F) -> Option<BeaconReading>
+where
+    F: Fn(usize) -> u8,
+{
+    let first_center = (x0 + 0.5 * cell_w).round();
+    let last_center = (x0 + ((CELL_COUNT - 1) as f64 + 0.5) * cell_w).round();
+    if first_center < 0.0 || last_center >= width as f64 {
+        return None;
+    }
+
+    let mut cells = [0u8; CELL_COUNT];
+    for (idx, slot) in cells.iter_mut().enumerate() {
+        let cx = (x0 + (idx as f64 + 0.5) * cell_w)
+            .round()
+            .clamp(0.0, (width - 1) as f64) as usize;
+        // When cells are >= 3.5px wide, use a 3-pixel center majority vote to resist 1px noise.
+        *slot = if cell_w >= 3.5 && cx > 0 && cx + 1 < width {
+            let a = sym_at(cx - 1);
+            let b = sym_at(cx);
+            let c = sym_at(cx + 1);
+            if a == b || a == c {
+                a
+            } else if b == c {
+                b
+            } else {
+                b
+            }
+        } else {
+            sym_at(cx)
+        };
+    }
+
+    if cells[0..4] != PREAMBLE {
+        return None;
+    }
+
+    let expected_sum: u32 =
+        (17u32 + cells[4..26].iter().map(|&c| c as u32).sum::<u32>()) % 64;
+    let got_sum: u32 = ((cells[26] as u32) << 3) | (cells[27] as u32);
+    if expected_sum != got_sum {
+        return None;
+    }
+
+    let zone_hash = read_bits3(&cells, 4, 6);
+    let subzone_hash = read_bits3(&cells, 10, 6);
+    let instance_id = read_bits3(&cells, 16, 5);
+    let ui_map_id = read_bits3(&cells, 21, 5);
+
+    Some(BeaconReading {
+        zone_hash,
+        subzone_hash,
+        instance_id,
+        ui_map_id,
+    })
+}
+
+fn grid_matches_payload_boundaries(
+    runs: &[(u8, usize, usize)],
+    preamble_idx: usize,
+    x0: f64,
+    cell_w: f64,
+) -> bool {
+    let strip_start = x0 + 3.5 * cell_w;
+    let strip_end = x0 + ((CELL_COUNT as f64) - 0.5) * cell_w;
+    let mut checked = 0usize;
+    let mut bad = 0usize;
+    for &(_, run_start, run_w) in &runs[preamble_idx + 4..] {
+        let edge = run_start as f64;
+        if edge >= strip_end {
+            break;
+        }
+        if edge <= strip_start || (run_w as f64) < (cell_w * 0.5).max(1.5) {
+            continue;
+        }
+        let rel = (edge - x0) / cell_w;
+        let err = (rel - rel.round()).abs();
+        checked += 1;
+        if err > 0.35 {
+            bad += 1;
+        }
+    }
+    checked == 0 || bad == 0
+}
+
 fn try_decode_runs<F>(runs: &[(u8, usize, usize)], width: usize, sym_at: &F) -> Option<BeaconReading>
 where
     F: Fn(usize) -> u8,
@@ -99,93 +297,52 @@ where
             continue;
         }
 
-        let mut cell_w = (w1 + w2) as f64 / 2.0;
-        if (w0 as f64) < cell_w - 1.5 || (w3 as f64) < cell_w - 1.5 {
+        let init_cw = (w1 + w2) as f64 / 2.0;
+        if (w0 as f64) < init_cw - 1.5 || (w3 as f64) < init_cw - 1.5 {
             continue;
         }
 
         // Known exact cell boundary anchors: (cell_index, pixel_x).
-        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(CELL_COUNT);
-        pts.push((1.0, runs[i + 1].1 as f64));
-        pts.push((2.0, runs[i + 2].1 as f64));
-        pts.push((3.0, runs[i + 3].1 as f64));
-        if ((w0 as f64) - cell_w).abs() <= 1.5 {
-            pts.push((0.0, runs[i].1 as f64));
+        let mut init_pts: Vec<(f64, f64)> = Vec::with_capacity(4);
+        init_pts.push((1.0, runs[i + 1].1 as f64));
+        init_pts.push((2.0, runs[i + 2].1 as f64));
+        init_pts.push((3.0, runs[i + 3].1 as f64));
+        if ((w0 as f64) - init_cw).abs() <= 1.5 {
+            init_pts.push((0.0, runs[i].1 as f64));
+        }
+        let init_x0 = runs[i + 1].1 as f64 - init_cw;
+
+        // 1. Primary phase-locked OLS grid fit across interior runs.
+        let (x0, cw, alt_branch) =
+            fit_grid_from_runs(runs, i, &init_pts, init_x0, init_cw, None);
+        if let Some(reading) = sample_and_verify_grid(x0, cw, width, sym_at) {
+            return Some(reading);
         }
 
-        // Phase-lock (x0, cell_w) incrementally across interior run transitions in cells 3..27
-        // so fractional UI-scaled cell widths (e.g. 5.625px at 1080p, 7.5px at 1440p, 11.25px at 4K)
-        // never drift across 28 cells.
-        let mut cur_cell: usize = 3;
-        let mut x0 = runs[i + 1].1 as f64 - cell_w;
-        for &( _, run_start, run_w ) in &runs[i + 3..] {
-            let n_cells = ((run_w as f64) / cell_w).round().max(1.0) as usize;
-            let next_cell = cur_cell + n_cells;
-            if next_cell >= CELL_COUNT {
-                break;
+        // 2. Retry neighboring cell count if a long same-color run had an ambiguous rounding.
+        if let Some(alt) = alt_branch {
+            let (ax0, acw, _) =
+                fit_grid_from_runs(runs, i, &init_pts, init_x0, init_cw, Some(alt));
+            if let Some(reading) = sample_and_verify_grid(ax0, acw, width, sym_at) {
+                return Some(reading);
             }
-            let run_end = (run_start + run_w) as f64;
-            pts.push((next_cell as f64, run_end));
-            cur_cell = next_cell;
+        }
 
-            let n = pts.len() as f64;
-            let mut sx = 0.0;
-            let mut sy = 0.0;
-            let mut sxx = 0.0;
-            let mut sxy = 0.0;
-            for &(px, py) in &pts {
-                sx += px;
-                sy += py;
-                sxx += px * px;
-                sxy += px * py;
-            }
-            let denom = n * sxx - sx * sx;
-            if denom > 1e-6 {
-                let fit_cw = (n * sxy - sx * sy) / denom;
-                let fit_x0 = (sy - fit_cw * sx) / n;
-                if (1.8..=17.0).contains(&fit_cw) {
-                    cell_w = fit_cw;
-                    x0 = fit_x0;
+        // 3. Deterministic preamble-only grid fallbacks (verified against observed payload boundaries).
+        if ((w0 as f64) - init_cw).abs() <= 1.5 && ((w3 as f64) - init_cw).abs() <= 1.5 {
+            let pre_x0 = runs[i].1 as f64;
+            let pre_cw = (w0 + w1 + w2 + w3) as f64 / 4.0;
+            if grid_matches_payload_boundaries(runs, i, pre_x0, pre_cw) {
+                if let Some(reading) = sample_and_verify_grid(pre_x0, pre_cw, width, sym_at) {
+                    return Some(reading);
                 }
             }
         }
-
-        let first_center = (x0 + 0.5 * cell_w).round();
-        let last_center = (x0 + ((CELL_COUNT - 1) as f64 + 0.5) * cell_w).round();
-        if first_center < 0.0 || last_center >= width as f64 {
-            continue;
+        if grid_matches_payload_boundaries(runs, i, init_x0, init_cw) {
+            if let Some(reading) = sample_and_verify_grid(init_x0, init_cw, width, sym_at) {
+                return Some(reading);
+            }
         }
-
-        let mut cells = [0u8; CELL_COUNT];
-        for (idx, slot) in cells.iter_mut().enumerate() {
-            let sample_x = (x0 + (idx as f64 + 0.5) * cell_w)
-                .round()
-                .clamp(0.0, (width - 1) as f64) as usize;
-            *slot = sym_at(sample_x);
-        }
-
-        if cells[0..4] != PREAMBLE {
-            continue;
-        }
-
-        let expected_sum: u32 =
-            (17u32 + cells[4..26].iter().map(|&c| c as u32).sum::<u32>()) % 64;
-        let got_sum: u32 = ((cells[26] as u32) << 3) | (cells[27] as u32);
-        if expected_sum != got_sum {
-            continue;
-        }
-
-        let zone_hash = read_bits3(&cells, 4, 6);
-        let subzone_hash = read_bits3(&cells, 10, 6);
-        let instance_id = read_bits3(&cells, 16, 5);
-        let ui_map_id = read_bits3(&cells, 21, 5);
-
-        return Some(BeaconReading {
-            zone_hash,
-            subzone_hash,
-            instance_id,
-            ui_map_id,
-        });
     }
 
     None
@@ -193,8 +350,9 @@ where
 
 /// Decodes a 28-cell beacon from a top-down 32-bit BGRA pixel buffer.
 /// Automatically locates the 4-cell preamble (Magenta -> Cyan -> Yellow -> Green),
-/// phase-locks fractional cell pixel width across any DPI/UI scale (including when
-/// `cells[4] == PREAMBLE[3]` such as Stormwind City), and verifies the 6-bit checksum.
+/// strips 1px transition seams before phase-locking fractional cell pixel width across
+/// any DPI/UI scale (including when `cells[4] == PREAMBLE[3]` such as Stormwind City),
+/// and verifies the 6-bit checksum.
 pub fn decode_beacon_from_bgra(
     bgra: &[u8],
     width: usize,
@@ -223,17 +381,17 @@ pub fn decode_beacon_from_bgra(
             runs.push((sym, start, x - start));
         }
 
-        if let Some(reading) = try_decode_runs(&runs, width, &sym_at) {
-            return Some(reading);
-        }
-
-        // Fallback: drop 1px anti-aliasing transition seams between cells and retry.
+        // Prefer seam-cleaned runs first so 1px transition/noise pixels cannot shift the
+        // grid fit into a false checksum match; fall back to raw runs if needed.
         if runs.iter().any(|r| r.2 == 1) {
-            let filtered: Vec<(u8, usize, usize)> =
-                runs.into_iter().filter(|r| r.2 >= 2).collect();
-            if let Some(reading) = try_decode_runs(&filtered, width, &sym_at) {
+            let cleaned = clean_seam_runs(&runs);
+            if let Some(reading) = try_decode_runs(&cleaned, width, &sym_at) {
                 return Some(reading);
             }
+        }
+
+        if let Some(reading) = try_decode_runs(&runs, width, &sym_at) {
+            return Some(reading);
         }
     }
 
@@ -767,5 +925,85 @@ mod tests {
         assert_eq!(seam_reading.zone_hash, hash18("Stormwind City"));
         assert_eq!(seam_reading.subzone_hash, hash18("Cathedral Square"));
         assert_eq!(seam_reading.ui_map_id, 1453);
+    }
+
+    #[test]
+    fn rejects_payload_1px_seam_shift_and_retries_ambiguous_long_zero_run() {
+        // Counterexample 1: 4px cells for Duskwood / The Hushed Bank (map 1431) with a 1px
+        // glitch at x=24 set to symbol 7 must NOT misfit the grid into a false checksum match.
+        let dusk_cells = encode_cells_for_test("Duskwood", "The Hushed Bank", 0, 1431);
+        let mut seam_buf = render_bgra_strip(&dusk_cells, 4, 0, 0, 256, 4, 0, 255);
+        for y in 0..4 {
+            let off = (y * 256 + 24) * 4;
+            seam_buf[off] = 255;
+            seam_buf[off + 1] = 255;
+            seam_buf[off + 2] = 255;
+            seam_buf[off + 3] = 255;
+        }
+        let dusk_reading = decode_beacon_from_bgra(&seam_buf, 256, 4)
+            .expect("1px payload seam must still decode cleanly");
+        assert_eq!(dusk_reading.zone_hash, hash18("Duskwood"));
+        assert_eq!(dusk_reading.subzone_hash, hash18("The Hushed Bank"));
+        assert_eq!(dusk_reading.ui_map_id, 1431);
+
+        // Counterexample 2: Westfall with empty subzone (13 consecutive zero cells) at
+        // cell_w=4.0833 and fractional offset=0.25 produces a 54px zero run where 54/4 rounds
+        // to 14 instead of 13; retry / preamble fallback must still recover map 1436.
+        let wf_cells = encode_cells_for_test("Westfall", "", 0, 1436);
+        let width = 256usize;
+        let height = 4usize;
+        let mut wf_buf = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let rel = (x as f64 - 0.25) / 4.0833;
+                let sym = if rel >= 0.0 {
+                    let idx = rel.floor() as usize;
+                    if idx < CELL_COUNT {
+                        wf_cells[idx]
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let off = (y * width + x) * 4;
+                wf_buf[off] = if (sym & 1) != 0 { 255 } else { 0 };
+                wf_buf[off + 1] = if (sym & 2) != 0 { 255 } else { 0 };
+                wf_buf[off + 2] = if (sym & 4) != 0 { 255 } else { 0 };
+                wf_buf[off + 3] = 255;
+            }
+        }
+        let wf_reading = decode_beacon_from_bgra(&wf_buf, width, height)
+            .expect("long same-color run with ambiguous rounding must decode cleanly");
+        assert_eq!(wf_reading.zone_hash, hash18("Westfall"));
+        assert_eq!(wf_reading.subzone_hash, 0);
+        assert_eq!(wf_reading.ui_map_id, 1436);
+
+        // Counterexample 3: 4.5px cells for Westfall/"" (map 1436) with pixel 114 set to 0
+        // splits a payload cell into 1px + 2px fragments; bridging preserves map 1436.
+        let mut split_buf =
+            render_fractional_bgra_strip(&wf_cells, 4.5, 0, 0, 0, None, 256, 4);
+        for y in 0..4 {
+            let off = (y * 256 + 114) * 4;
+            split_buf[off] = 0;
+            split_buf[off + 1] = 0;
+            split_buf[off + 2] = 0;
+            split_buf[off + 3] = 255;
+        }
+        let split_reading = decode_beacon_from_bgra(&split_buf, 256, 4)
+            .expect("split cell around 1px glitch must bridge and decode cleanly");
+        assert_eq!(split_reading.zone_hash, hash18("Westfall"));
+        assert_eq!(split_reading.ui_map_id, 1436);
+
+        // Counterexample 4: corrupted checksum at 5.25px cells must be rejected instead of
+        // letting a drifted 5.0px preamble fallback match a different map.
+        let mut corrupt_cells = wf_cells;
+        corrupt_cells[26] = (corrupt_cells[26] + 1) % 8;
+        let corrupt_buf =
+            render_fractional_bgra_strip(&corrupt_cells, 5.25, 0, 0, 0, None, 256, 4);
+        assert!(
+            decode_beacon_from_bgra(&corrupt_buf, 256, 4).is_none(),
+            "corrupted strip must not pass via drifted preamble fallback"
+        );
     }
 }

@@ -838,12 +838,17 @@ test('play-playlist SPA navigation between two playlists waits for new playlist 
     assert.equal(res.navigating, true);
     assert.equal(sidebarLink.clicks, 1);
 
-    // Mutation fires 20ms later while old playlist header is STILL mounted -> must NOT click old button!
+    // Mutation fires 20ms later and even 800ms later while old playlist header is STILL mounted -> must NOT click old button!
     currentNow += 20;
     assert.equal(typeof observerCallback, 'function');
     observerCallback();
     assert.equal(oldShuffleBtn.clicks, 0, 'must not click stale previous playlist button before new DOM renders');
     assert.ok(storage.getItem(helpers.PENDING_PLAY_KEY), 'pending intent must stay armed while waiting');
+
+    currentNow += 800;
+    observerCallback();
+    assert.equal(oldShuffleBtn.clicks, 0, 'must not click stale previous playlist button after 800ms delay');
+    assert.ok(storage.getItem(helpers.PENDING_PLAY_KEY), 'pending intent must still wait for target playlist');
 
     // Now React renders the new playlist header with its own shuffle-all button
     const newShuffleBtn = new FakeElement('button', { 'data-test': 'shuffle-all' }, [], { text: 'Shuffle' });
@@ -857,6 +862,188 @@ test('play-playlist SPA navigation between two playlists waits for new playlist 
     assert.equal(oldShuffleBtn.clicks, 0);
     assert.equal(newShuffleBtn.clicks, 1, 'must click new playlist shuffle-all once new DOM mounts');
     assert.equal(storage.getItem(helpers.PENDING_PLAY_KEY), null, 'pending intent cleared after click');
+  } finally {
+    provider.cleanup();
+  }
+});
+
+test('play-playlist SPA navigation from an album page waits for playlist DOM and never clicks stale album Shuffle', () => {
+  const storage = new FakeStorage();
+  const idNew = '88888888-8888-8888-8888-888888888888';
+  let currentNow = 4_000_000;
+  let observerCallback = null;
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      observerCallback = cb;
+    }
+    observe() {}
+    disconnect() {}
+  }
+
+  const albumShuffleBtn = new FakeElement('button', { 'data-test': 'shuffle-all' }, [], { text: 'Shuffle' });
+  const mainEl = new FakeElement('main', {}, [
+    new FakeElement('div', {}, [], { text: 'Some Album' }),
+    albumShuffleBtn,
+  ]);
+  const loc = {
+    origin: 'https://tidal.com',
+    pathname: '/album/12345',
+    href: 'https://tidal.com/album/12345',
+  };
+  const sidebarLink = new FakeElement('a', { href: `/playlist/${idNew}` }, [], {
+    text: 'Stormwind',
+    onClick() {
+      loc.pathname = `/playlist/${idNew}`;
+      loc.href = `https://tidal.com/playlist/${idNew}`;
+    },
+  });
+  const doc = new FakeDocument([
+    new FakeElement('nav', {}, [sidebarLink]),
+    mainEl,
+  ]);
+
+  const provider = createTidalProvider({
+    document: doc,
+    location: loc,
+    navigator: {},
+    sessionStorage: storage,
+    MutationObserver: FakeMutationObserver,
+    now: () => currentNow,
+  });
+
+  try {
+    const res = provider.run({ action: 'play-playlist', playlistId: idNew, playlistName: 'Stormwind', shuffle: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.navigating, true);
+
+    currentNow += 20;
+    observerCallback();
+    assert.equal(albumShuffleBtn.clicks, 0, 'must not click stale album shuffle-all button');
+    assert.ok(storage.getItem(helpers.PENDING_PLAY_KEY));
+
+    const playlistShuffleBtn = new FakeElement('button', { 'data-test': 'shuffle-all' }, [], { text: 'Shuffle' });
+    mainEl.children = [];
+    mainEl.appendChild(new FakeElement('div', {}, [], { text: 'Stormwind' }));
+    mainEl.appendChild(playlistShuffleBtn);
+    albumShuffleBtn.isConnected = false;
+
+    currentNow += 100;
+    observerCallback();
+    assert.equal(albumShuffleBtn.clicks, 0);
+    assert.equal(playlistShuffleBtn.clicks, 1);
+    assert.equal(storage.getItem(helpers.PENDING_PLAY_KEY), null);
+  } finally {
+    provider.cleanup();
+  }
+});
+
+test('play-playlist does not click unrelated dialog play button while <main> is empty', () => {
+  const idTarget = '99999999-9999-9999-9999-999999999999';
+  const dialogPlayBtn = new FakeElement('button', { 'data-test': 'play' }, [], { text: 'Play' });
+  const doc = new FakeDocument([
+    new FakeElement('main', {}, []),
+    new FakeElement('div', { role: 'dialog' }, [dialogPlayBtn]),
+  ]);
+
+  const provider = createTidalProvider({
+    document: doc,
+    location: { origin: 'https://tidal.com', pathname: `/playlist/${idTarget}`, href: `https://tidal.com/playlist/${idTarget}` },
+    navigator: {},
+    sessionStorage: new FakeStorage(),
+  });
+
+  try {
+    const res = provider.run({ action: 'play-playlist', playlistId: idTarget, shuffle: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.immediate, undefined, 'must wait for <main> instead of clicking dialog button');
+    assert.equal(dialogPlayBtn.clicks, 0);
+  } finally {
+    provider.cleanup();
+  }
+});
+
+test('play-playlist ignores shuffle toggle buttons (aria-pressed) and clicks play-all instead', () => {
+  const idTarget = 'abababab-abab-abab-abab-abababababab';
+  const shuffleToggle = new FakeElement('button', { 'data-test': 'shuffle', 'aria-pressed': 'true' }, [], { text: 'Shuffle' });
+  const playAllBtn = new FakeElement('button', { 'data-test': 'play-all' }, [], { text: 'Play' });
+  const footerShuffle = new FakeElement('button', { 'data-test': 'shuffle', 'aria-pressed': 'true' });
+
+  const doc = new FakeDocument([
+    new FakeElement('main', {}, [shuffleToggle, playAllBtn]),
+    new FakeElement('div', { id: 'footerPlayer' }, [footerShuffle]),
+  ]);
+
+  const provider = createTidalProvider({
+    document: doc,
+    location: { origin: 'https://tidal.com', pathname: `/playlist/${idTarget}`, href: `https://tidal.com/playlist/${idTarget}` },
+    navigator: {},
+    sessionStorage: new FakeStorage(),
+  });
+
+  try {
+    const res = provider.run({ action: 'play-playlist', playlistId: idTarget, shuffle: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.immediate, true);
+    assert.equal(shuffleToggle.clicks, 0, 'must not click a pressed shuffle toggle');
+    assert.equal(playAllBtn.clicks, 1, 'must click play-all to start playlist playback');
+    assert.equal(footerShuffle.clicks, 0, 'footer shuffle is already on');
+  } finally {
+    provider.cleanup();
+  }
+});
+
+test('play-playlist recognizes non-toggle "Shuffle all tracks" action and handles reused button with differing anchor label', () => {
+  const storage = new FakeStorage();
+  const idOld = 'cdcdcdcd-cdcd-cdcd-cdcd-cdcdcdcdcdcd';
+  const idNew = 'efefefef-efef-efef-efef-efefefefefef';
+  let observerCallback = null;
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      observerCallback = cb;
+    }
+    observe() {}
+    disconnect() {}
+  }
+
+  const reusedShuffleBtn = new FakeElement('button', { 'data-test': 'shuffle', 'aria-label': 'Shuffle all tracks' });
+  const heading = new FakeElement('h1', {}, [], { text: 'Old Playlist' });
+  const mainEl = new FakeElement('main', {}, [heading, reusedShuffleBtn]);
+  const loc = {
+    origin: 'https://tidal.com',
+    pathname: `/playlist/${idOld}`,
+    href: `https://tidal.com/playlist/${idOld}`,
+  };
+  const sidebarLink = new FakeElement('a', { href: `/playlist/${idNew}`, 'aria-label': 'Open Stormwind' }, [], {
+    onClick() {
+      loc.pathname = `/playlist/${idNew}`;
+      loc.href = `https://tidal.com/playlist/${idNew}`;
+    },
+  });
+  const doc = new FakeDocument([new FakeElement('nav', {}, [sidebarLink]), mainEl]);
+
+  const provider = createTidalProvider({
+    document: doc,
+    location: loc,
+    navigator: {},
+    sessionStorage: storage,
+    MutationObserver: FakeMutationObserver,
+  });
+
+  try {
+    const res = provider.run({ action: 'play-playlist', playlistId: idNew, shuffle: true });
+    assert.equal(res.ok, true);
+    assert.equal(res.navigating, true);
+
+    // Still showing Old Playlist -> must not click reused button yet
+    observerCallback();
+    assert.equal(reusedShuffleBtn.clicks, 0);
+
+    // React updates heading text in place to "Stormwind" (does not contain "Open Stormwind") while reusing button node
+    heading._text = 'Stormwind';
+    observerCallback();
+    assert.equal(reusedShuffleBtn.clicks, 1, 'must click non-toggle "Shuffle all tracks" once main content updates');
   } finally {
     provider.cleanup();
   }
