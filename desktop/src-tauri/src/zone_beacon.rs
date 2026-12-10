@@ -68,9 +68,133 @@ fn read_bits3(cells: &[u8], start: usize, count: usize) -> u32 {
     value
 }
 
+fn try_decode_runs<F>(runs: &[(u8, usize, usize)], width: usize, sym_at: &F) -> Option<BeaconReading>
+where
+    F: Fn(usize) -> u8,
+{
+    if runs.len() < 4 {
+        return None;
+    }
+
+    for i in 0..=runs.len() - 4 {
+        if runs[i].0 != PREAMBLE[0]
+            || runs[i + 1].0 != PREAMBLE[1]
+            || runs[i + 2].0 != PREAMBLE[2]
+            || runs[i + 3].0 != PREAMBLE[3]
+        {
+            continue;
+        }
+
+        let w0 = runs[i].2;
+        let w1 = runs[i + 1].2;
+        let w2 = runs[i + 2].2;
+        let w3 = runs[i + 3].2;
+
+        // Only the two inner preamble cells (Cyan and Yellow) are guaranteed not to merge
+        // with adjacent background pixels (left of cell 0) or payload cells[4] == 2 (Green,
+        // e.g. Stormwind City where hash18 >> 15 == 2).
+        let min_inner = w1.min(w2);
+        let max_inner = w1.max(w2);
+        if min_inner < 2 || max_inner > 16 || max_inner > min_inner + 2 {
+            continue;
+        }
+
+        let mut cell_w = (w1 + w2) as f64 / 2.0;
+        if (w0 as f64) < cell_w - 1.5 || (w3 as f64) < cell_w - 1.5 {
+            continue;
+        }
+
+        // Known exact cell boundary anchors: (cell_index, pixel_x).
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(CELL_COUNT);
+        pts.push((1.0, runs[i + 1].1 as f64));
+        pts.push((2.0, runs[i + 2].1 as f64));
+        pts.push((3.0, runs[i + 3].1 as f64));
+        if ((w0 as f64) - cell_w).abs() <= 1.5 {
+            pts.push((0.0, runs[i].1 as f64));
+        }
+
+        // Phase-lock (x0, cell_w) incrementally across interior run transitions in cells 3..27
+        // so fractional UI-scaled cell widths (e.g. 5.625px at 1080p, 7.5px at 1440p, 11.25px at 4K)
+        // never drift across 28 cells.
+        let mut cur_cell: usize = 3;
+        let mut x0 = runs[i + 1].1 as f64 - cell_w;
+        for &( _, run_start, run_w ) in &runs[i + 3..] {
+            let n_cells = ((run_w as f64) / cell_w).round().max(1.0) as usize;
+            let next_cell = cur_cell + n_cells;
+            if next_cell >= CELL_COUNT {
+                break;
+            }
+            let run_end = (run_start + run_w) as f64;
+            pts.push((next_cell as f64, run_end));
+            cur_cell = next_cell;
+
+            let n = pts.len() as f64;
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut sxx = 0.0;
+            let mut sxy = 0.0;
+            for &(px, py) in &pts {
+                sx += px;
+                sy += py;
+                sxx += px * px;
+                sxy += px * py;
+            }
+            let denom = n * sxx - sx * sx;
+            if denom > 1e-6 {
+                let fit_cw = (n * sxy - sx * sy) / denom;
+                let fit_x0 = (sy - fit_cw * sx) / n;
+                if (1.8..=17.0).contains(&fit_cw) {
+                    cell_w = fit_cw;
+                    x0 = fit_x0;
+                }
+            }
+        }
+
+        let first_center = (x0 + 0.5 * cell_w).round();
+        let last_center = (x0 + ((CELL_COUNT - 1) as f64 + 0.5) * cell_w).round();
+        if first_center < 0.0 || last_center >= width as f64 {
+            continue;
+        }
+
+        let mut cells = [0u8; CELL_COUNT];
+        for (idx, slot) in cells.iter_mut().enumerate() {
+            let sample_x = (x0 + (idx as f64 + 0.5) * cell_w)
+                .round()
+                .clamp(0.0, (width - 1) as f64) as usize;
+            *slot = sym_at(sample_x);
+        }
+
+        if cells[0..4] != PREAMBLE {
+            continue;
+        }
+
+        let expected_sum: u32 =
+            (17u32 + cells[4..26].iter().map(|&c| c as u32).sum::<u32>()) % 64;
+        let got_sum: u32 = ((cells[26] as u32) << 3) | (cells[27] as u32);
+        if expected_sum != got_sum {
+            continue;
+        }
+
+        let zone_hash = read_bits3(&cells, 4, 6);
+        let subzone_hash = read_bits3(&cells, 10, 6);
+        let instance_id = read_bits3(&cells, 16, 5);
+        let ui_map_id = read_bits3(&cells, 21, 5);
+
+        return Some(BeaconReading {
+            zone_hash,
+            subzone_hash,
+            instance_id,
+            ui_map_id,
+        });
+    }
+
+    None
+}
+
 /// Decodes a 28-cell beacon from a top-down 32-bit BGRA pixel buffer.
 /// Automatically locates the 4-cell preamble (Magenta -> Cyan -> Yellow -> Green),
-/// calibrates cell pixel width across any DPI/UI scale, and verifies the 6-bit checksum.
+/// phase-locks fractional cell pixel width across any DPI/UI scale (including when
+/// `cells[4] == PREAMBLE[3]` such as Stormwind City), and verifies the 6-bit checksum.
 pub fn decode_beacon_from_bgra(
     bgra: &[u8],
     width: usize,
@@ -99,68 +223,17 @@ pub fn decode_beacon_from_bgra(
             runs.push((sym, start, x - start));
         }
 
-        if runs.len() < 4 {
-            continue;
+        if let Some(reading) = try_decode_runs(&runs, width, &sym_at) {
+            return Some(reading);
         }
 
-        for i in 0..=runs.len() - 4 {
-            if runs[i].0 != PREAMBLE[0]
-                || runs[i + 1].0 != PREAMBLE[1]
-                || runs[i + 2].0 != PREAMBLE[2]
-                || runs[i + 3].0 != PREAMBLE[3]
-            {
-                continue;
+        // Fallback: drop 1px anti-aliasing transition seams between cells and retry.
+        if runs.iter().any(|r| r.2 == 1) {
+            let filtered: Vec<(u8, usize, usize)> =
+                runs.into_iter().filter(|r| r.2 >= 2).collect();
+            if let Some(reading) = try_decode_runs(&filtered, width, &sym_at) {
+                return Some(reading);
             }
-
-            let w0 = runs[i].2;
-            let w1 = runs[i + 1].2;
-            let w2 = runs[i + 2].2;
-            let w3 = runs[i + 3].2;
-            let min_w = w0.min(w1).min(w2).min(w3);
-            let max_w = w0.max(w1).max(w2).max(w3);
-
-            // Reject noise: each preamble cell must be 2..=16px and roughly equal width.
-            if min_w < 2 || max_w > 16 || max_w > min_w + 2 {
-                continue;
-            }
-
-            let start_x = runs[i].1 as f64;
-            let total_preamble_w = (w0 + w1 + w2 + w3) as f64;
-            let cell_w = total_preamble_w / 4.0;
-
-            let last_center = (start_x + ((CELL_COUNT - 1) as f64 + 0.5) * cell_w).round() as usize;
-            if last_center >= width {
-                continue;
-            }
-
-            let mut cells = [0u8; CELL_COUNT];
-            for (idx, slot) in cells.iter_mut().enumerate() {
-                let sample_x = (start_x + (idx as f64 + 0.5) * cell_w).round() as usize;
-                *slot = sym_at(sample_x.min(width - 1));
-            }
-
-            if cells[0..4] != PREAMBLE {
-                continue;
-            }
-
-            let expected_sum: u32 =
-                (17u32 + cells[4..26].iter().map(|&c| c as u32).sum::<u32>()) % 64;
-            let got_sum: u32 = ((cells[26] as u32) << 3) | (cells[27] as u32);
-            if expected_sum != got_sum {
-                continue;
-            }
-
-            let zone_hash = read_bits3(&cells, 4, 6);
-            let subzone_hash = read_bits3(&cells, 10, 6);
-            let instance_id = read_bits3(&cells, 16, 5);
-            let ui_map_id = read_bits3(&cells, 21, 5);
-
-            return Some(BeaconReading {
-                zone_hash,
-                subzone_hash,
-                instance_id,
-                ui_map_id,
-            });
         }
     }
 
@@ -240,8 +313,8 @@ mod win32_capture {
     const SRCCOPY: u32 = 0x00CC_0020;
     const DIB_RGB_COLORS: u32 = 0;
     const BI_RGB: u32 = 0;
-    const CAPTURE_WIDTH: i32 = 448;
-    const CAPTURE_HEIGHT: i32 = 24;
+    const CAPTURE_WIDTH: i32 = 512;
+    const CAPTURE_HEIGHT: i32 = 32;
 
     #[repr(C)]
     #[derive(Default)]
@@ -596,5 +669,103 @@ mod tests {
             match_beacon_rule(&westfall, &rules).map(|r| r.playlist_id.as_str()),
             Some("chill-i-brothers")
         );
+    }
+
+    fn render_fractional_bgra_strip(
+        cells: &[u8; CELL_COUNT],
+        cell_w: f64,
+        offset_x: usize,
+        left_bg_sym: u8,
+        right_bg_sym: u8,
+        seam_sym: Option<u8>,
+        width: usize,
+        height: usize,
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; width * height * 4];
+        let set_sym = |buf: &mut [u8], x: usize, y: usize, sym: u8| {
+            let off = (y * width + x) * 4;
+            buf[off] = if (sym & 1) != 0 { 255 } else { 0 };
+            buf[off + 1] = if (sym & 2) != 0 { 255 } else { 0 };
+            buf[off + 2] = if (sym & 4) != 0 { 255 } else { 0 };
+            buf[off + 3] = 255;
+        };
+
+        for y in 0..height {
+            for x in 0..width {
+                let sym = if x < offset_x {
+                    left_bg_sym
+                } else {
+                    let idx = ((x - offset_x) as f64 / cell_w).floor() as usize;
+                    if idx < CELL_COUNT {
+                        cells[idx]
+                    } else {
+                        right_bg_sym
+                    }
+                };
+                set_sym(&mut buf, x, y, sym);
+            }
+            // Optionally inject a 1px anti-aliasing seam between cell 0 and cell 1.
+            if let Some(seam) = seam_sym {
+                let boundary_x = offset_x + (cell_w.round() as usize);
+                if boundary_x < width {
+                    set_sym(&mut buf, boundary_x, y, seam);
+                }
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn decodes_stormwind_city_preamble_collision_and_fractional_resolutions() {
+        // Stormwind City hash18 = 96721 -> top 3 bits cells[4] == 2 == PREAMBLE[3] (Green).
+        // The old decoder merged PREAMBLE[3] + cells[4] into a 2x run and rejected Stormwind City!
+        assert_eq!((hash18("Stormwind City") >> 15) & 7, PREAMBLE[3] as u32);
+
+        let cases = [
+            ("Stormwind City", "Trade District", 0u32, 1453u32),
+            ("Stormwind City", "", 0, 1453),
+            ("Duskwood", "The Hushed Bank", 0, 1431),
+            ("Duskwood", "The Dead Acre", 0, 1431),
+            ("Elwynn Forest", "Goldshire", 0, 1429),
+        ];
+
+        // Real WoW UI-unscaled 4-unit cell widths: 720p, 1080p-win, 1080p, 1200p, 1440p, 1600p, 4K
+        let heights = [720.0_f64, 1009.0, 1080.0, 1200.0, 1440.0, 1600.0, 2160.0];
+
+        for &(zone, subzone, inst, map_id) in &cases {
+            let cells = encode_cells_for_test(zone, subzone, inst, map_id);
+            for &h in &heights {
+                let cell_w = 4.0 * h / 768.0;
+                // Include left-edge Magenta collision (sym 5) and right-edge same-color background.
+                let bgra = render_fractional_bgra_strip(
+                    &cells,
+                    cell_w,
+                    3,
+                    PREAMBLE[0],
+                    cells[CELL_COUNT - 1],
+                    None,
+                    512,
+                    8,
+                );
+                let reading = decode_beacon_from_bgra(&bgra, 512, 8).unwrap_or_else(|| {
+                    panic!(
+                        "failed to decode beacon for {zone}/{subzone} at height={h} (cell_w={cell_w:.3})"
+                    )
+                });
+                assert_eq!(reading.zone_hash, hash18(zone));
+                assert_eq!(reading.subzone_hash, hash18(subzone));
+                assert_eq!(reading.instance_id, inst);
+                assert_eq!(reading.ui_map_id, map_id);
+            }
+        }
+
+        // Also verify 1px anti-aliasing transition seam between preamble cells still decodes.
+        let sw_cells = encode_cells_for_test("Stormwind City", "Cathedral Square", 0, 1453);
+        let seam_bgra = render_fractional_bgra_strip(&sw_cells, 7.5, 0, 0, 0, Some(7), 512, 8);
+        let seam_reading = decode_beacon_from_bgra(&seam_bgra, 512, 8)
+            .expect("should decode Stormwind City even with 1px transition seam");
+        assert_eq!(seam_reading.zone_hash, hash18("Stormwind City"));
+        assert_eq!(seam_reading.subzone_hash, hash18("Cathedral Square"));
+        assert_eq!(seam_reading.ui_map_id, 1453);
     }
 }

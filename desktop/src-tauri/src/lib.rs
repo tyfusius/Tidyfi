@@ -738,6 +738,7 @@ fn spawn_background_services(app: AppHandle, state: Arc<AppState>) {
             let mut interval = tokio::time::interval(Duration::from_millis(500));
             let mut last_reading: Option<BeaconReading> = None;
             let mut last_rules_fingerprint: Option<String> = None;
+            let mut last_bridge_connected = false;
 
             loop {
                 interval.tick().await;
@@ -757,8 +758,13 @@ fn spawn_background_services(app: AppHandle, state: Arc<AppState>) {
                                 .unwrap_or_else(|e| e.into_inner());
                             serde_json::to_string(&cfg.zone_rules).ok()
                         };
+                        let bridge_connected = state_for_beacon.bridge.snapshot().connected;
+                        let bridge_just_connected = bridge_connected && !last_bridge_connected;
+                        last_bridge_connected = bridge_connected;
+
                         let changed = last_reading != Some(reading)
-                            || last_rules_fingerprint != rules_fp;
+                            || last_rules_fingerprint != rules_fp
+                            || bridge_just_connected;
                         if changed {
                             last_reading = Some(reading);
                             last_rules_fingerprint = rules_fp;
